@@ -33,14 +33,18 @@ is bumped for this crate's own fixes and features within that egui line.
   (`src/spell_check/fast_suggest.rs`). `prewarm()` now builds that index, so its
   ~136 ms cost is paid at startup rather than on the first right-click that needs
   a fallback.
-- **Suggestions and the check pass run off the UI thread.** The right-click
-  suggestion lookup — tens of milliseconds typically, over a second for long
-  words — used to execute inline when the menu opened, freezing the window. It
-  now runs on a dedicated worker thread, with the menu showing a placeholder
-  until the result lands. If the worker is unavailable the lookup falls back to
-  computing inline, so the menu can never be stranded on the placeholder. On
-  `wasm32`, where there is no thread to offload to, both the check and the
-  suggestion lookup run inline as before.
+- **Suggestions now run off the UI thread too.** The right-click suggestion
+  lookup — tens of milliseconds typically, over a second for long words — used to
+  execute inline when the menu opened, freezing the window. It now runs on its own
+  dedicated worker thread, with the menu showing a placeholder until the result
+  lands. It is deliberately a second thread rather than a second request type on
+  the check worker (which has run off-thread since 0.35.1): that worker coalesces
+  by keeping only the newest request per widget id, which is right for text checks
+  but would silently drop a suggestion request arriving in the same drain, and a
+  separate thread also keeps a slow `suggest` from delaying a check. If the worker
+  is unavailable the lookup falls back to computing inline, so the menu can never
+  be stranded on the placeholder. On `wasm32`, where there is no thread to offload
+  to, both the check and the suggestion lookup run inline as before.
 - **Tokenizer digit handling.** A token may now contain digits but must contain
   at least one letter, so `SpO2`, `CO2` and `O2` are single tokens instead of
   `Sp` + `2`, while `38.4` and `120/80` still flag nothing. Leading digit runs
