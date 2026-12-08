@@ -101,8 +101,8 @@ the feature table below.
 | Feature | Default | Description |
 | --- | --- | --- |
 | `grammar` | Yes | Enables grammar hints through `harper-core`. Disable default features for spelling-only builds. |
-| `medical-en` | Yes | Adds the bundled medical dictionary to every widget. Costs ~286 KB of dictionary data in the binary (measured: 11.068 MB → 11.361 MB for the demo example, unstripped). |
-| `fast-suggest` | Yes | Replaces spellbook's O(N) ngram suggestion fallback with a precomputed SymSpell delete index over the medical vocabulary. Implies `medical-en`. ~172x faster on the medical suggestion path (763.9 ms → 4.4 ms for the 48-word benchmark corpus, i.e. ~15.9 ms → ~0.09 ms per word) for ~14 MiB resident and a ~136 ms one-time index build that `prewarm()` absorbs. Costs ~109 KB in the binary. |
+| `medical-en` | Yes | Adds the bundled medical dictionary to every widget. Costs 288,616 B of dictionary data in the binary, measured `grammar` → `grammar+medical-en` on the demo example (release, unstripped) — the same baseline as the total default-feature delta. |
+| `fast-suggest` | Yes | Replaces spellbook's O(N) ngram suggestion fallback with a precomputed SymSpell delete index over the medical vocabulary. Implies `medical-en`. ~172x faster on the medical suggestion path (763.9 ms → 4.4 ms for the 48-word benchmark corpus, i.e. ~15.9 ms → ~0.09 ms per word). Its cost is runtime, not size: ~14 MiB resident and a ~136 ms one-time index build that `prewarm()` absorbs. |
 
 To build a spelling-only widget, or to pick features individually:
 

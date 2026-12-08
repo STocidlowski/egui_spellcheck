@@ -56,8 +56,16 @@ const EN_US_DIC: &str = include_str!("spell_check/dictionaries/en_US.dic");
 /// Supplemental medical word list (drug names, lab/test names, etc.) that the
 /// stock `en_US` dictionary doesn't know about. It is compiled only when the
 /// `medical-en` feature is enabled, which it is by default. Both files are
-/// `include_str!`-embedded, so the feature costs ~286 KB in the binary whether or
-/// not the widget is ever shown.
+/// `include_str!`-embedded, so the feature costs ~282 KB in the binary whether
+/// or not the widget is ever shown: 285,887 B of `.dic` plus 3,387 B of `.aff`
+/// is 289,274 B of embedded string data.
+///
+/// Do not "correct" that to the 288,616 B figure used in the README and
+/// CHANGELOG. That one is the *binary-size* delta measured `grammar` ->
+/// `grammar+medical-en` on the release demo build -- a different quantity,
+/// measured a different way. The two are close only because the embedded data
+/// is most of the delta; neither is derived from the other, so making them
+/// equal would reintroduce a real error.
 #[cfg(feature = "medical-en")]
 const MEDICAL_AFF: &str = include_str!("spell_check/dictionaries/medical.aff");
 #[cfg(feature = "medical-en")]

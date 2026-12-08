@@ -70,8 +70,9 @@ all-features = true
 # with `default-features = false` and re-enable individually as needed.
 #
 # `medical-en` and `fast-suggest` are on by default as of this release. The
-# measured cost is small and the latency benefit is not: +292,896 bytes of
-# dictionary data and +111,256 bytes for the index in the binary (see README),
+# measured cost is small and the latency benefit is not: `medical-en` adds
+# 288,616 bytes of dictionary data, measured `grammar` -> `grammar+medical-en`
+# (the same baseline as the total default-feature delta of 384,720 bytes),
 # against a suggestion path that is ~172x slower without `fast-suggest`.
 default = ["grammar", "medical-en", "fast-suggest"]
 grammar = ["dep:harper-core"]

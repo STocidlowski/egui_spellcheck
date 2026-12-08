@@ -20,12 +20,12 @@ is bumped for this crate's own fixes and features within that egui line.
 
 - **`medical-en` and `fast-suggest` are now enabled by default**, alongside the
   existing default `grammar`. Measured cost of the change, on the demo example
-  (release, unstripped): `medical-en` adds 292,896 bytes and `fast-suggest`
-  111,256 bytes, i.e. the default binary grows from 24.17 MiB to 24.54 MiB
-  (+1.5%). The benefit is much larger: the medical suggestion path goes from
-  763.9 ms to 4.4 ms per pass over the 48-word benchmark corpus (~172x), with
-  top-8 recall unchanged within noise (99.0% vs 99.1% over 800 typos). Opt out
-  with `default-features = false`.
+  (release, unstripped): `medical-en` adds 288,616 bytes, measured `grammar` →
+  `grammar+medical-en`, and the full default feature set takes the binary from
+  25,348,216 to 25,732,936 bytes — 24.17 MiB to 24.54 MiB, +1.5%. The benefit is
+  much larger: the medical suggestion path goes from 763.9 ms to 4.4 ms per pass
+  over the 48-word benchmark corpus (~172x), with top-8 recall unchanged within
+  noise (99.0% vs 99.1% over 800 typos). Opt out with `default-features = false`.
 - **Suggestion latency.** `suggest` no longer runs spellbook's O(N) ngram
   fallback. The new `fast-suggest` feature keeps spellbook's affix-aware edit
   pass and replaces only the fallback with a precomputed SymSpell delete index
@@ -60,15 +60,26 @@ is bumped for this crate's own fixes and features within that egui line.
   hyphenated headwords — the engine only ever sees `Cheyne` and `Stokes`, never
   `Cheyne-Stokes`), lowercase twins for capitalised headwords, digit-bearing
   headwords (914), and curly-apostrophe handling via `ICONV` so `Tourette's`
-  with U+2019 is recognised. Of the 472 curated clinical abbreviations the
-  generator tracks in `MUST_HAVE_TERMS`, the real engine accepted 322 before
-  this regeneration and 470 after (DKA/CBC/NPO/PRN/TID/HCV/NICU/G6P among them;
-  only `CoA` and `cAMP` remain unmatched), and all 14 known typo strings that
-  had leaked into the previous dictionary are rejected again.
+  with U+2019 is recognised. Title-case head words with no lower-case twin fell
+  from 10,011 to 105: all 105 survivors are two characters, and 90 of them carry
+  a digit (`A1`/`B12`-class vitamin, coagulation and complement factors), which
+  the generator exempts deliberately through `MIN_DECAPITALISE_LEN = 3`. Of the
+  472 curated clinical terms the generator tracks in `MUST_HAVE_TERMS` — 124
+  clinical words, 279 abbreviations, 69 delisted brands — the real engine
+  accepted 322 before this regeneration and 470 after; within the 279-term
+  abbreviation block, 133 became 277
+  (DKA/CBC/NPO/PRN/TID/HCV/NICU/G6P among them; only `CoA` and `cAMP` remain
+  unmatched), and all 14 known typo strings that had leaked into the previous
+  dictionary are rejected again.
 - **`medical.aff` grew from 1,061 to 3,387 bytes** to declare the affix flags the
   regenerated `.dic` uses (`E G I M S U X`, where the old `.aff` declared only
   `M S`). The two files must be updated together; a new `.dic` against the old
   `.aff` silently loses every derived form. A test now catches that pairing.
+- **The published `.crate` grows by 7 files, it does not shrink.**
+  `cargo package --list` reports 23 files on `master` and 30 here: five
+  `benches/`, `src/spell_check/fast_suggest.rs`, and `.gitattributes`. The
+  `exclude` list keeps 11 measurement-only examples out; without it this branch
+  would publish 41.
 
 ### Added
 
