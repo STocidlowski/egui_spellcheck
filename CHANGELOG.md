@@ -8,6 +8,139 @@ supported `egui` release (0.36.x targets egui 0.36), while the patch component
 is bumped for this crate's own fixes and features within that egui line.
 
 
+## Unreleased
+
+> **Version not bumped.** This entry is left as `Unreleased` deliberately. The
+> crate version tracks the supported `egui` release (0.36.x ↔ egui 0.36) and the
+> patch component is the maintainer's call; the work below does not claim a
+> number. Note that the currently published `0.36.3` has no entry of its own —
+> the hold-to-dictate feature was released without one.
+
+### Changed
+
+- **`medical-en` and `fast-suggest` are now enabled by default**, alongside the
+  existing default `grammar`. Measured cost of the change, on the demo example
+  (release, unstripped): `medical-en` adds 292,896 bytes and `fast-suggest`
+  111,256 bytes, i.e. the default binary grows from 24.17 MiB to 24.54 MiB
+  (+1.5%). The benefit is much larger: the medical suggestion path goes from
+  763.9 ms to 4.4 ms per pass over the 48-word benchmark corpus (~172x), with
+  top-8 recall unchanged within noise (99.0% vs 99.1% over 800 typos). Opt out
+  with `default-features = false`.
+- **Suggestion latency.** `suggest` no longer runs spellbook's O(N) ngram
+  fallback. The new `fast-suggest` feature keeps spellbook's affix-aware edit
+  pass and replaces only the fallback with a precomputed SymSpell delete index
+  over the medical vocabulary, consulted solely when the edit pass finds nothing
+  (`src/spell_check/fast_suggest.rs`). `prewarm()` now builds that index, so its
+  ~136 ms cost is paid at startup rather than on the first right-click that needs
+  a fallback.
+- **Suggestions and the check pass run off the UI thread.** The right-click
+  suggestion lookup — tens of milliseconds typically, over a second for long
+  words — used to execute inline when the menu opened, freezing the window. It
+  now runs on a dedicated worker thread, with the menu showing a placeholder
+  until the result lands. If the worker is unavailable the lookup falls back to
+  computing inline, so the menu can never be stranded on the placeholder. On
+  `wasm32`, where there is no thread to offload to, both the check and the
+  suggestion lookup run inline as before.
+- **Tokenizer digit handling.** A token may now contain digits but must contain
+  at least one letter, so `SpO2`, `CO2` and `O2` are single tokens instead of
+  `Sp` + `2`, while `38.4` and `120/80` still flag nothing. Leading digit runs
+  are kept only for ordinal suffixes (`56714th`, which `en_US.aff`'s
+  `COMPOUNDRULE` expects) and trimmed otherwise, so `10mg` checks as `mg`
+  rather than flagging a dose. Digit-qualified abbreviations whose letters are
+  known (`CD3`, `L2`, `B12`) are accepted; without that rule the digit change
+  flagged 6.8% more tokens on a 60k-line clinical corpus instead of 0.4%.
+- **`medical.dic` regenerated from UMLS 2026AA: 25,703 → 27,756 entries.**
+  Against the real engine, the flagged-token rate on 30,815 distinct in-sample
+  clinical tokens fell from 6.19% to 2.33% (−62.4%). The regeneration adds
+  hyphen sub-parts as standalone headwords (1,274 previously unreachable
+  hyphenated headwords — the engine only ever sees `Cheyne` and `Stokes`, never
+  `Cheyne-Stokes`), lowercase twins for capitalised headwords, digit-bearing
+  headwords (914), and curly-apostrophe handling via `ICONV` so `Tourette's`
+  with U+2019 is recognised. 236 curated clinical abbreviations
+  (DKA/CBC/NPO/PRN/TID/HCV/NICU/G6P…) are now accepted, and all 14 known typo
+  strings that had leaked into the previous dictionary are rejected again.
+- **`medical.aff` grew from 1,061 to 3,238 bytes** to declare the affix flags the
+  regenerated `.dic` uses (`E G I M S U X`, where the old `.aff` declared only
+  `M S`). The two files must be updated together; a new `.dic` against the old
+  `.aff` silently loses every derived form. A test now catches that pairing.
+
+### Added
+
+- **`DictionaryStatus` and `dictionary_status()`** — a queryable health report
+  for the bundled dictionaries. `Dictionary::new` is all-or-nothing and a base
+  dictionary that fails to parse makes the widget fail *open* (nothing flagged),
+  which is right for a text field but must not be invisible. Status is
+  `NotLoaded`, `Ok`, or a specific `*Failed` variant carrying the parse error.
+- **Criterion benchmarks** under `benches/`: `spellcheck` (check/suggest latency
+  and dictionary load by word-length bucket and typo class), `suggest_strategy`
+  (the effect of spellbook's `with_ngram_suggestions` switch on both latency and
+  recall), `suggest_impls` (spellbook vs SymSpell head-to-head), and `hybrid`
+  (the shipped design, with top-8 recall reported alongside latency). Note that
+  `suggest/<dict>/<bucket>` benchmarks time a **12-word batch**, not one word.
+- **`--mesh-file` support in the dictionary generator** (`mesh_source.py`),
+  opt-in. A MeSH-sourced build was measured and **rejected** — see below — but
+  the source is kept so the measurement can be repeated.
+
+### Fixed
+
+- **The dictionary generator was not deterministic.** Two runs over identical
+  UMLS input produced different `medical.dic` files, differing in 3–6 casing
+  entries, because two places built a lookup over a `set` and let first-seen
+  order decide which of a word and its lowercase twin to drop — and `set`
+  iteration order varies with `PYTHONHASHSEED`. In some runs `HbS` (sickle
+  haemoglobin) was silently dropped. Both sites now iterate in a defined order
+  with a documented tie-break that keeps the capitalised acronym. Two runs under
+  different `PYTHONHASHSEED` values are now byte-identical apart from the
+  provenance timestamp, and a test asserts it.
+- **The provenance header was parsed as vocabulary.** The generator writes a
+  `#`-prefixed header above the word-count line, but `fast_suggest` and two
+  measurement helpers skipped a fixed one line and so indexed the header
+  fragments *and the entry count itself* as words: `suggest("27757")` returned
+  `["27756"]` as a real suggestion. Parsing now mirrors spellbook's own parser,
+  which skips `#` lines both before the count and between entries.
+- **A missing de-dup reference is now a hard error.** The generator's
+  `--exclude-dic` default pointed at a path that does not exist in this
+  repository, so the default run logged one line and silently skipped
+  de-duplication against `en_US`, producing a 37% larger dictionary. It now
+  fails fast, before any UMLS streaming.
+- **`--icd10cm-source` was accepted and ignored.** The flag was a placeholder;
+  it now errors with "not implemented" instead of pretending to work.
+- **The wasm suggestion cache recomputed on every frame.** The `wasm32` inline
+  path gated on "is the suggestion list empty" rather than on the `computed`
+  flag its native counterpart uses, so any word with genuinely no suggestions
+  re-ran the full lookup on every frame the menu stayed open — on the single
+  browser thread. It now uses the same `computed` gate, treating an empty list
+  as the real answer it is.
+
+### Not done, and why
+
+- **MeSH as a dictionary source was rejected.** It looked like the biggest
+  coverage win available (+14,600 candidate words, +56.8%), but measured against
+  the real engine it raised false accepts by 13.8% relative, and it ships
+  `acetominophen` — a genuine misspelling — as a literal MeSH preferred label.
+  A dictionary that teaches a typo is worse than one that misses a word.
+- **136 chemical/acronym fragment regressions were not chased.** The
+  regeneration made some fragmentary forms newly *un*known. Fixing them means
+  widening what the generator accepts, and false accepts are the worse failure
+  mode for a clinical spell-checker, so the narrower behaviour was kept.
+- **No multi-word phrase layer.** The premise was measured and refuted: 97.7% of
+  multi-word clinical phrases already pass. The real problem behind the
+  symptom was a hyphen tokenisation bug, fixed in the dictionary instead.
+
+### Known issues
+
+- **`medical.dic` is not byte-reproducible across days.** The provenance header
+  carries a generation timestamp, so regenerating on a later date always changes
+  the file even when the vocabulary is identical. Reproducibility holds within a
+  run, not across dates.
+- **The WASM claim is not verified in CI.** There is no `wasm32-unknown-unknown`
+  job, despite the crate advertising WASM support as a headline. The default
+  feature set does not build for wasm out of the box: `getrandom`, reached via
+  `ahash` from both `harper-core` and `symspell_rs`, refuses to compile until the
+  consuming application enables its `wasm_js` feature. This is documented in the
+  README and was verified by hand, but nothing enforces it. Note this predates
+  the changes above — `grammar` alone already had this problem.
+
 ## Release 0.36.2
 
 ### Changed

@@ -31,9 +31,9 @@ fn note_editor(ui: &mut egui::Ui, note: &mut String) {
 }
 ```
 
-Enable the default `grammar` feature for grammar hints, the optional
-`medical-en` feature for bundled medical terminology, or use
-`default-features = false` to build a spelling-only widget.
+All three features — `grammar`, `medical-en` and `fast-suggest` — are on by
+default. Use `default-features = false` to build a spelling-only widget, and add
+back individually whatever you need.
 
 
 ## Features
@@ -44,9 +44,9 @@ Enable the default `grammar` feature for grammar hints, the optional
   standard editing commands (Undo, Cut/Copy/Paste/Delete, Select All).
 - Personal words persist in egui's storage; ignored words are kept for the
   current session.
-- An optional bundled medical word list, enabled once per application with the
-  `medical-en` feature.
-- Optional grammar checks, enabled by default with the `grammar` feature.
+- A bundled medical word list, enabled by default with the `medical-en`
+  feature.
+- Grammar checks, enabled by default with the `grammar` feature.
 - No automatic text replacement: users explicitly select every suggestion.
 
 ## Installation
@@ -92,24 +92,97 @@ suggestions.
 cargo run --example spellcheck_demo
 ```
 
-To also enable the bundled medical terminology, run:
-
-```sh
-cargo run --example spellcheck_demo --features medical-en
-```
+Medical terminology and the fast suggestion index are on by default, so the
+plain dependency line above already gives you both. To build without them, see
+the feature table below.
 
 ## Feature flags
 
 | Feature | Default | Description |
 | --- | --- | --- |
 | `grammar` | Yes | Enables grammar hints through `harper-core`. Disable default features for spelling-only builds. |
-| `medical-en` | No | Adds the bundled medical dictionary to every widget. Increases the final binary size. |
+| `medical-en` | Yes | Adds the bundled medical dictionary to every widget. Costs ~286 KB of dictionary data in the binary (measured: 11.068 MB → 11.361 MB for the demo example, unstripped). |
+| `fast-suggest` | Yes | Replaces spellbook's O(N) ngram suggestion fallback with a precomputed SymSpell delete index over the medical vocabulary. Implies `medical-en`. ~172x faster on the medical suggestion path (763.9 ms → 4.4 ms for the 48-word benchmark corpus, i.e. ~15.9 ms → ~0.09 ms per word) for ~14 MiB resident and a ~136 ms one-time index build that `prewarm()` absorbs. Costs ~109 KB in the binary. |
 
-Enable medical terminology for an application with:
+To build a spelling-only widget, or to pick features individually:
 
 ```toml
 [dependencies]
-egui_spellcheck = { version = "0.36.2", features = ["medical-en"] }
+egui_spellcheck = { version = "0.36.2", default-features = false, features = ["grammar"] }
+```
+
+> [!NOTE]
+> **Suggestion latency, and what you give up by disabling `fast-suggest`.** The
+> default path runs spellbook's affix-aware edit pass and consults the SymSpell
+> index only when that pass finds nothing, which keeps the O(N) ngram scan out of
+> the hot path. On the medical corpus (`hybrid/medical/*`, 48 words per
+> iteration, measured 2026-12-08): spellbook's ngram fallback **763.9 ms**,
+> edit-pass-only 4.3 ms, and the default hybrid **4.4 ms** — about **172x**
+> faster than the fallback (~15.9 ms → ~0.09 ms per word).
+> Recall is effectively unchanged: top-8 recall of the ground-truth word over
+> 800 medical typos is **99.0%** for the hybrid against **99.1%** for the ngram
+> fallback (a 0.1-point difference on 800 samples is not distinguishable from
+> noise). Earlier figures of 94.8% vs 93.6% were measured against the *previous*
+> dictionary and no longer reproduce.
+>
+> If you enable `medical-en` *without* `fast-suggest`, you get that ngram
+> fallback instead. It scans the whole word list, so its cost grows with
+> dictionary size: the 2026-12-08 regeneration is 8% larger (25,703 → 27,756
+> entries) and made short medical misspellings about **35% slower** on that path
+> (~55 ms → ~74 ms for a 12-word batch, `suggest/medical/1-4`). Suggestions are
+> computed off the UI thread, so typing never stalls, but the context menu fills
+> in later. Disabling `fast-suggest` only makes sense if ~14 MiB of resident
+> index is unwelcome in your process.
+
+> [!WARNING]
+> **Benchmark units differ.** `suggest/medical/<bucket>` in
+> `benches/spellcheck.rs` times a **batch of 12 words** per iteration, not one
+> word. `hybrid/*` in `benches/hybrid.rs` times the full **48-word** corpus.
+> And `suggest/merged/en_plus_medical_per_word` calls `Dictionary::suggest`
+> directly rather than the crate's own path, so it does **not** exercise
+> `fast-suggest` and measures ~200 ms either way, within noise, with the feature
+> on or off — do not read it as evidence about `fast-suggest`.
+
+## What counts as a word
+
+The tokenizer splits text into maximal runs of alphabetic characters, inner
+apostrophes and digits. The rules that are deliberate, and the measurements
+behind them:
+
+- **Digits continue a token, but a token must contain a letter.** `SpO2`, `CO2`
+  and `O2` are single tokens; `38.4`, `120/80` and `Take 2 tablets` flag nothing.
+  Previously `SpO2` split into `Sp` + `2`, so alphanumeric clinical tokens could
+  never match a dictionary entry however complete the dictionary was.
+- **Leading digits are kept only for ordinal suffixes** (`th`/`st`/`nd`/`rd`), so
+  `56714th` is checked as one token -- which is what `en_US.aff`'s
+  `COMPOUNDRULE n*1t` exists for. Any other leading digit run is trimmed, so
+  `10mg` checks as `mg` rather than flagging a dose.
+- **A digit-qualified abbreviation is accepted if its letters are known.**
+  Keeping digits produces tokens like `CD3`, `L2` and `B12` that neither
+  dictionary lists, while `CD`, `L` and `B` are known. Without this rule the
+  digit change
+  flagged **+6.8%** more tokens on a 60k-line clinical corpus; with it, **+0.4%**.
+- **A hyphen separates words.** This is unchanged: the engine only ever sees
+  `Cheyne` and `Stokes`, never `Cheyne-Stokes`. Keeping the hyphen was
+  implemented and measured, and rejected: **+5.2%** more flags on a clinical
+  corpus and **+18.1%** on real notes. The fix lives in the dictionary instead:
+  the bundled `medical.dic` lists every hyphen sub-part as its own headword
+  (before the 2026-12-08 regeneration, 1,274 hyphenated headwords were
+  unreachable this way).
+
+## Dictionary load failures
+
+`Dictionary::new` is all-or-nothing, and a base dictionary that fails to parse
+makes the widget fail *open* -- nothing is flagged, so a corrupt bundle silently
+disables spell-checking rather than squiggling every word. That is the right
+behaviour for a text field, but it must not be invisible. Query it explicitly:
+
+```no_run
+use egui_spellcheck::dictionary_status;
+match dictionary_status() {
+    egui_spellcheck::DictionaryStatus::Ok => {}
+    other => log::error!("spell-check degraded: {other:?}"),
+}
 ```
 
 ## Startup performance
@@ -129,6 +202,12 @@ On native targets the warm-up runs on a background thread; on `wasm32` it runs
 eagerly on the calling thread (browsers have no background thread to offload
 to). The call is idempotent and safe to invoke more than once.
 
+The warm-up covers the base dictionary, the medical dictionary, the SymSpell
+fallback index built by `fast-suggest` (~136 ms), and harper's grammar engine.
+On `wasm32` all of that is paid synchronously inside `prewarm()`, so it should be
+called during startup rather than deferred to the first frame you would rather
+not stall.
+
 Beyond the one-time warm-up, the recurring per-check work (dominated by the
 grammar linter) also runs on a shared background worker thread on native
 targets: after you pause typing, the widget dispatches the check off-thread and
@@ -139,9 +218,11 @@ thread.
 ## WebAssembly
 
 The crate is WebAssembly-friendly and requires no network or file access at
-runtime. One caveat applies when the default `grammar` feature is enabled: a
-transitive dependency (`getrandom`) needs its browser backend selected for
-`wasm32-unknown-unknown`. Add the following to the consuming application:
+runtime. One caveat applies to any build that enables `grammar` **or**
+`fast-suggest` — which is to say, to the default feature set: a transitive
+dependency (`getrandom`, reached through `ahash` from both `harper-core` and
+`symspell_rs`) refuses to compile for `wasm32-unknown-unknown` until its browser
+backend is selected. Add the following to the consuming application:
 
 ```toml
 # Cargo.toml of your wasm app
@@ -149,14 +230,30 @@ transitive dependency (`getrandom`) needs its browser backend selected for
 getrandom = { version = "0.3", features = ["wasm_js"] }
 ```
 
-and build with the matching backend flag:
+and, for clarity, the matching backend flag (a no-op on `getrandom` 0.3.4, which
+selects the backend from the feature alone, but required on older 0.3.x):
 
 ```sh
 RUSTFLAGS='--cfg getrandom_backend="wasm_js"' \
   cargo build --target wasm32-unknown-unknown
 ```
 
-Spelling-only builds (`default-features = false`) do not need this.
+The feature is what actually does the work; verified 2026-12-08 that the feature
+alone is sufficient on `getrandom` 0.3.4, and that the `--cfg` alone is *not*
+(`getrandom` errors that the backend requires the feature). This is a property of
+`getrandom` 0.3, not of this crate, and it cannot be fixed from here without
+declaring a target-gated dependency on a crate we do not otherwise use — see the
+open question in the release notes.
+
+A spelling-only build (`default-features = false`, no `fast-suggest`) does not
+pull `getrandom` and needs neither step.
+
+> [!WARNING]
+> **This is not verified in CI.** The crate has no `wasm32-unknown-unknown` job,
+> so the claim above is checked by hand, not on every commit. It was verified
+> 2026-12-08 with `cargo check --target wasm32-unknown-unknown --all-features`
+> plus the two settings above; without them the build fails inside `getrandom`
+> with a `compile_error!`. Adding a wasm job to CI is an open item.
 
 ## License
 
