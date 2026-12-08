@@ -35,6 +35,27 @@ exclude = [
     "licensed/",
     "src/medical_dictionary_generator/",
     "**/__pycache__/",
+    # One-off measurement harnesses written while tuning this release. They are
+    # development instrumentation, not part of the library's API or its demo, and
+    # several of them default to reading a corpus from `/tmp/corpus.txt` -- a path
+    # that means nothing to a downstream user and would just produce a confusing
+    # error. They stay in the repository (the docs cite them as the provenance of
+    # specific measurements) but do not ship in the published .crate.
+    #
+    # Note the consequence: doc comments in `src/` and `benches/` cite some of
+    # these paths as the source of a number. Those citations point at the
+    # repository, not at the package.
+    "examples/digit_delta.rs",
+    "examples/fallback_probe.rs",
+    "examples/fallback_safety.rs",
+    "examples/frame_cost.rs",
+    "examples/hyphen_with_subparts.rs",
+    "examples/lower_as_title.rs",
+    "examples/mem_probe.rs",
+    "examples/merge_cost.rs",
+    "examples/prefix_tuning.rs",
+    "examples/suggest_latency.rs",
+    "examples/tokenizer_ab.rs",
 ]
 
 [package.metadata.docs.rs]

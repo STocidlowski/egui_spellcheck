@@ -1,0 +1,34 @@
+# Normalise line endings to LF in the working tree and in the index.
+#
+# Why this file exists: the repository's committed convention is LF (every text
+# file at HEAD is LF), but files have repeatedly arrived with a whole-file
+# LF->CRLF flip -- an editor or a Windows-side checkout writing CRLF into an
+# otherwise-untouched file. Those flips show up as a "modified" file whose diff
+# is 100% of its lines, which hides the real change and makes review impossible.
+# One file (CHANGELOG.md) had drifted to a MIX of CRLF and LF, which is worse
+# than either: no tool agrees on what it means.
+#
+# `text=auto` makes git detect text files and normalise them to LF in the index;
+# `eol=lf` pins the *working tree* to LF too, so a Windows checkout does not
+# re-introduce CRLF on clone. Binary files are left alone by `text=auto`, but the
+# explicit binary rules below make that immune to misdetection.
+* text=auto eol=lf
+
+# Never touch these. A .jpg with CRLF bytes inside it is still a .jpg, and
+# `text=auto` can guess wrong on small or unusual binaries.
+*.jpg binary
+*.jpeg binary
+*.png binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.zip binary
+*.gz binary
+*.dct binary
+
+# Dictionary data is generated and compared byte-for-byte; keep it LF and never
+# let a whitespace filter touch it.
+*.dic text eol=lf -whitespace
+*.aff text eol=lf -whitespace
