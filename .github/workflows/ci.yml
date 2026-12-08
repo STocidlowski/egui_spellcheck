@@ -24,3 +24,36 @@ jobs:
       - run: cargo test --all-features
       - run: cargo test --no-default-features
       - run: cargo test --no-default-features --features medical-en
+
+  # The crate advertises WebAssembly support as a headline claim, and until now
+  # nothing in CI built for wasm -- which is how a `getrandom` breakage that made
+  # the default feature set unbuildable on wasm32 went unnoticed. This job is the
+  # prevention; the README documents the consumer-side half.
+  #
+  # `--lib` deliberately, NOT `--all-targets`: the dev-dependency `criterion`
+  # hard-errors on wasm ("Rayon cannot be used when targeting wasi32") even with
+  # `--no-default-features`, so the benches and examples cannot be built for this
+  # target at all. Checking the library is what exercises the feature gates and
+  # the `cfg(target_arch = "wasm32")` code paths, which is the point.
+  #
+  # `-D warnings` matters here more than anywhere else: the wasm code paths differ
+  # from native, so bindings that exist on only one target are easy to leave dead,
+  # and dead code is a warning native CI never sees.
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      # Spelling-only: no getrandom anywhere in the graph.
+      - run: >-
+          cargo clippy --target wasm32-unknown-unknown --lib
+          --no-default-features -- -D warnings
+      # Default features (grammar + medical-en + fast-suggest): pulls getrandom
+      # via harper-core and symspell_rs, and is the configuration the README's
+      # wasm instructions apply to.
+      - run: >-
+          cargo clippy --target wasm32-unknown-unknown --lib
+          --all-features -- -D warnings

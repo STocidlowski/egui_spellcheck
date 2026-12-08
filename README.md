@@ -218,42 +218,42 @@ thread.
 ## WebAssembly
 
 The crate is WebAssembly-friendly and requires no network or file access at
-runtime. One caveat applies to any build that enables `grammar` **or**
-`fast-suggest` — which is to say, to the default feature set: a transitive
-dependency (`getrandom`, reached through `ahash` from both `harper-core` and
-`symspell_rs`) refuses to compile for `wasm32-unknown-unknown` until its browser
-backend is selected. Add the following to the consuming application:
+runtime.
+
+One dependency wrinkle is handled for you. Any build that enables `grammar` **or**
+`fast-suggest` — which is to say, the default feature set — pulls `getrandom`
+(through `ahash`, from both `harper-core` and `symspell_rs`), and `getrandom` 0.3
+refuses to compile for `wasm32-unknown-unknown` until its browser backend is
+selected. This crate declares the target-gated dependency that selects it:
 
 ```toml
-# Cargo.toml of your wasm app
+# already in this crate's Cargo.toml; nothing to do in yours
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.3", features = ["wasm_js"] }
 ```
 
-and, for clarity, the matching backend flag (a no-op on `getrandom` 0.3.4, which
-selects the backend from the feature alone, but required on older 0.3.x):
+so `cargo build --target wasm32-unknown-unknown` works with no action on your
+part. If your own dependency graph pins `getrandom` to a different major, add the
+same two lines yourself — they are additive and harmless.
 
-```sh
-RUSTFLAGS='--cfg getrandom_backend="wasm_js"' \
-  cargo build --target wasm32-unknown-unknown
-```
+Two details worth knowing, both verified against `getrandom` 0.3.4:
 
-The feature is what actually does the work; verified 2026-12-08 that the feature
-alone is sufficient on `getrandom` 0.3.4, and that the `--cfg` alone is *not*
-(`getrandom` errors that the backend requires the feature). This is a property of
-`getrandom` 0.3, not of this crate, and it cannot be fixed from here without
-declaring a target-gated dependency on a crate we do not otherwise use — see the
-open question in the release notes.
+- The **`wasm_js` feature** is what does the work. The
+  `--cfg getrandom_backend="wasm_js"` rustflag is **not** sufficient on its own:
+  `getrandom`'s `backends.rs` nests that `cfg` *inside* the feature gate, so the
+  flag alone still errors. (getrandom's own error text claims the feature alone is
+  insufficient, which is misleading on this version.) The flag is harmless and was
+  required by earlier 0.3.x releases, so setting it is fine.
+- A spelling-only build (`default-features = false`, no `fast-suggest`) does not
+  pull `getrandom` at all and needs none of the above.
 
-A spelling-only build (`default-features = false`, no `fast-suggest`) does not
-pull `getrandom` and needs neither step.
-
-> [!WARNING]
-> **This is not verified in CI.** The crate has no `wasm32-unknown-unknown` job,
-> so the claim above is checked by hand, not on every commit. It was verified
-> 2026-12-08 with `cargo check --target wasm32-unknown-unknown --all-features`
-> plus the two settings above; without them the build fails inside `getrandom`
-> with a `compile_error!`. Adding a wasm job to CI is an open item.
+> [!NOTE]
+> **This is covered by CI.** A `wasm` job runs
+> `cargo clippy --target wasm32-unknown-unknown --lib -- -D warnings` for both
+> `--no-default-features` and `--all-features`. It checks `--lib` rather than
+> `--all-targets` because the dev-dependency `criterion` hard-errors on wasm
+> ("Rayon cannot be used when targeting wasi32") even with `--no-default-features`,
+> so the benches and examples cannot be built for this target at all.
 
 ## License
 

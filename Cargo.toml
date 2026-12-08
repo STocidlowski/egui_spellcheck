@@ -117,6 +117,23 @@ harper-core = { version = "2.5.0", optional = true }
 # Only linked when the `fast-suggest` feature is enabled; see the feature docs.
 symspell_rs = { version = "7.0.1", optional = true }
 
+# `getrandom` is a transitive dependency reached by two independent routes:
+# `harper-core` (the `grammar` feature) and `symspell_rs` (the `fast-suggest`
+# feature), both through `ahash`. On `wasm32-unknown-unknown` getrandom 0.3
+# refuses to build -- it emits a `compile_error!` unless its `wasm_js` backend is
+# selected -- so a wasm consumer could not build this crate's default feature set
+# without adding this dependency to their own Cargo.toml. Declaring it here,
+# target-gated so it is inert on every other target, makes the advertised WASM
+# support work out of the box.
+#
+# The `wasm_js` FEATURE is what does the work. The `--cfg getrandom_backend=...`
+# rustflag is NOT sufficient on its own: getrandom's backends.rs nests the cfg
+# *inside* the feature gate, so the cfg alone still errors. The flag remains
+# documented in the README because it was required by earlier getrandom 0.3.x
+# releases and is harmless now.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"] }
+
 [dev-dependencies]
 # `default-features = false` drops eframe's default Linux windowing backends, so
 # `winit` would have no platform backend on Linux and fail with

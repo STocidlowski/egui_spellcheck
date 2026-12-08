@@ -83,6 +83,16 @@ is bumped for this crate's own fixes and features within that egui line.
 
 ### Fixed
 
+- **The default feature set did not build for `wasm32-unknown-unknown`, and
+  nothing in CI caught it** — despite the crate advertising WASM support as a
+  headline. `getrandom`, reached via `ahash` from both `harper-core` and
+  `symspell_rs`, refuses to compile until its `wasm_js` feature is enabled. The
+  crate now declares that feature through a target-gated dependency, so wasm
+  consumers need no extra configuration, and CI runs a `wasm` clippy job over
+  both `--no-default-features` and `--all-features`. The breakage predated this
+  release — `grammar` alone already had it — and `fast-suggest` added a second,
+  independent path to it.
+
 - **The dictionary generator was not deterministic.** Two runs over identical
   UMLS input produced different `medical.dic` files, differing in 3–6 casing
   entries, because two places built a lookup over a `set` and let first-seen
@@ -133,13 +143,6 @@ is bumped for this crate's own fixes and features within that egui line.
   carries a generation timestamp, so regenerating on a later date always changes
   the file even when the vocabulary is identical. Reproducibility holds within a
   run, not across dates.
-- **The WASM claim is not verified in CI.** There is no `wasm32-unknown-unknown`
-  job, despite the crate advertising WASM support as a headline. The default
-  feature set does not build for wasm out of the box: `getrandom`, reached via
-  `ahash` from both `harper-core` and `symspell_rs`, refuses to compile until the
-  consuming application enables its `wasm_js` feature. This is documented in the
-  README and was verified by hand, but nothing enforces it. Note this predates
-  the changes above — `grammar` alone already had this problem.
 
 ## Release 0.36.2
 
