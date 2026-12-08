@@ -8,4 +8,6 @@ pub use dictation::{
     DictationControl, DictationIntent, DictationTextEdit, DictationTextEditOutput, DictationUiState,
 };
 
-pub use spell_check::{SpellCheckTextEdit, prewarm, suggestions};
+pub use spell_check::{
+    DictionaryStatus, SpellCheckTextEdit, dictionary_status, prewarm, suggestions,
+};

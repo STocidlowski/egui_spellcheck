@@ -2,8 +2,15 @@
 //!
 //! [`SpellCheckTextEdit`] wraps an [`TextEdit`] and underlines misspelled
 //! words using the native-Rust, Hunspell-compatible [`spellbook`] crate. It is
-//! WASM-friendly (no native FFI, no blocking I/O) and ships an embedded
+//! WASM-friendly (no native FFI, no blocking I/O, and every thread spawn is
+//! `cfg`-gated so the `wasm32` paths run inline) and ships an embedded
 //! `en_US` dictionary.
+//!
+//! "WASM-friendly" has one caveat inherited from the dependency graph: the default
+//! features pull `getrandom` (via `ahash`, from both `harper-core` and
+//! `symspell_rs`), which refuses to build for `wasm32-unknown-unknown` until its
+//! `wasm_js` feature is enabled by the consuming application. See the README's
+//! WebAssembly section. A spelling-only build does not pull it.
 //!
 //! Per the project's patient-safety principle, the widget *only* flags and
 //! suggests; it never autocorrects clinical text. Suggestions are surfaced via
@@ -33,6 +40,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
+/// SymSpell-backed suggestion fallback. See `spell_check/fast_suggest.rs`.
+mod fast_suggest;
+
 use egui::text::{ByteIndex, LayoutJob, LayoutSection};
 use egui::{Color32, FontSelection, Response, Stroke, TextEdit, TextFormat, Ui};
 use serde::{Deserialize, Serialize};
@@ -45,7 +55,9 @@ const EN_US_DIC: &str = include_str!("spell_check/dictionaries/en_US.dic");
 
 /// Supplemental medical word list (drug names, lab/test names, etc.) that the
 /// stock `en_US` dictionary doesn't know about. It is compiled only when the
-/// `medical-en` feature is enabled.
+/// `medical-en` feature is enabled, which it is by default. Both files are
+/// `include_str!`-embedded, so the feature costs ~286 KB in the binary whether or
+/// not the widget is ever shown.
 #[cfg(feature = "medical-en")]
 const MEDICAL_AFF: &str = include_str!("spell_check/dictionaries/medical.aff");
 #[cfg(feature = "medical-en")]
@@ -56,6 +68,33 @@ const MEDICAL_DIC: &str = include_str!("spell_check/dictionaries/medical.dic");
 /// as a `const` so it's greppable and used consistently.
 const PERSONAL_DICTIONARY_KEY: &str = "spellcheck.personal_dictionary";
 
+/// Iterate the entry lines of a Hunspell `.dic`, skipping the `#`-comment
+/// provenance header and the word-count line.
+///
+/// The count line is *not* reliably the first line: the generator writes a
+/// `#`-prefixed provenance header above it (UMLS release, source SABs, run date,
+/// entry count). spellbook skips `#` lines both before the count and between
+/// entries (`aff/parser.rs`, `Lines::new` and `advance_line`), so anything that
+/// parses a `.dic` itself has to do the same or it will treat header text as
+/// vocabulary. `;` and `//` are *not* comment markers for spellbook -- `#` is
+/// the only safe one, which is why the generator uses it.
+///
+/// Shared by [`fast_suggest`] (which builds its own index) and the tests that
+/// assert dictionary shape, so they cannot drift from the engine's view. It is
+/// dead in builds that enable neither `fast-suggest` nor tests, hence the allow.
+#[allow(dead_code)]
+fn dic_entry_lines(dic: &str) -> impl Iterator<Item = &str> {
+    let mut lines = dic.lines().peekable();
+    while lines
+        .peek()
+        .is_some_and(|l| l.trim_start().starts_with('#'))
+    {
+        lines.next();
+    }
+    lines.next(); // the word-count line
+    lines.filter(|l| !l.trim_start().starts_with('#'))
+}
+
 /// Underline color for misspelled words (egui has no wavy stroke, so a solid
 /// underline is used).
 const SPELL_UNDERLINE_COLOR: Color32 = Color32::from_rgb(0xD3, 0x2F, 0x2F);
@@ -63,15 +102,125 @@ const SPELL_UNDERLINE_COLOR: Color32 = Color32::from_rgb(0xD3, 0x2F, 0x2F);
 #[cfg(feature = "grammar")]
 const GRAMMAR_UNDERLINE_COLOR: Color32 = Color32::from_rgb(0x19, 0x76, 0xD2);
 
+/// Load state of the embedded dictionaries, as reported by
+/// [`dictionary_status`].
+///
+/// This exists because a dictionary that fails to parse makes `is_correct`
+/// **fail open** -- every word is treated as correct, so spell-checking silently
+/// stops working and the only trace is a `log::error!`. In a GUI application
+/// (especially a WASM build, or a native build with no terminal attached) that
+/// log line is frequently invisible, so "spell-check is off" is indistinguishable
+/// from "this note has no typos". An embedding app can poll this to surface the
+/// problem to the user instead.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DictionaryStatus {
+    /// Nothing has consulted the dictionaries yet, so they have not been parsed.
+    /// Becomes `Ok` or a `*Failed` variant on first use (or after [`prewarm`]).
+    #[default]
+    NotLoaded,
+    /// Every enabled dictionary parsed successfully.
+    Ok,
+    /// The base `en_US` dictionary failed to parse. Spell-checking is effectively
+    /// disabled and every word is reported as correct.
+    BaseDictionaryFailed {
+        /// The parse error, as reported by `spellbook`.
+        error: String,
+    },
+    /// `en_US` is fine but the supplemental medical list failed to parse. Base
+    /// checking still works; medical vocabulary will be flagged as misspelled.
+    MedicalDictionaryFailed {
+        /// The parse error, as reported by `spellbook`.
+        error: String,
+    },
+}
+
+impl DictionaryStatus {
+    /// Whether checking is working normally.
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok)
+    }
+
+    /// Whether the failure is the total one (base dictionary unusable, so
+    /// everything fails open).
+    #[must_use]
+    pub fn is_total_failure(&self) -> bool {
+        matches!(self, Self::BaseDictionaryFailed { .. })
+    }
+}
+
+/// Where the load status is recorded. A `Mutex<Option<..>>` rather than an
+/// `AtomicU64` because the status carries an error string; it is written at most
+/// twice per process (once per dictionary) and read rarely, so the lock is not
+/// on any hot path.
+fn status_slot() -> &'static std::sync::Mutex<Option<DictionaryStatus>> {
+    static STATUS: OnceLock<std::sync::Mutex<Option<DictionaryStatus>>> = OnceLock::new();
+    STATUS.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Record a dictionary load outcome. A base-dictionary failure always wins over a
+/// medical one, since it is the more severe condition.
+fn record_status(status: DictionaryStatus) {
+    let mut slot = status_slot()
+        .lock()
+        .expect("spellcheck dictionary status mutex poisoned");
+    let replace = match (&*slot, &status) {
+        (None, _) => true,
+        (Some(DictionaryStatus::BaseDictionaryFailed { .. }), _) => false,
+        (Some(DictionaryStatus::Ok), DictionaryStatus::MedicalDictionaryFailed { .. }) => true,
+        _ => false,
+    };
+    if replace {
+        *slot = Some(status);
+    }
+}
+
+/// The load state of the embedded dictionaries.
+///
+/// Returns [`DictionaryStatus::NotLoaded`] until something has actually parsed a
+/// dictionary; call [`prewarm`] at startup to force the parse and get a definite
+/// answer immediately.
+///
+/// ```
+/// use egui_spellcheck::DictionaryStatus;
+///
+/// // After `prewarm()`, a healthy build reports `Ok`.
+/// let status = egui_spellcheck::dictionary_status();
+/// assert!(
+///     matches!(
+///         status,
+///         DictionaryStatus::NotLoaded | DictionaryStatus::Ok
+///     ),
+///     "bundled dictionaries must parse: {status:?}"
+/// );
+/// ```
+#[must_use]
+pub fn dictionary_status() -> DictionaryStatus {
+    status_slot()
+        .lock()
+        .expect("spellcheck dictionary status mutex poisoned")
+        .clone()
+        .unwrap_or_default()
+}
+
 /// Lazily built process-wide base dictionary (`en_US`). Building parses the
 /// whole word list, so it is done once and cached (see `spellbook` docs: don't
 /// build per-frame).
 fn dictionary() -> Option<&'static Dictionary> {
     static DICT: OnceLock<Option<Dictionary>> = OnceLock::new();
     DICT.get_or_init(|| match Dictionary::new(EN_US_AFF, EN_US_DIC) {
-        Ok(dict) => Some(dict),
+        Ok(dict) => {
+            record_status(DictionaryStatus::Ok);
+            Some(dict)
+        }
         Err(err) => {
-            log::error!("failed to load en_US spelling dictionary: {err}");
+            // Fail-open: `is_correct` treats every word as correct when this is
+            // `None`. Loudly recorded so the app can surface it -- see
+            // `dictionary_status`.
+            log::error!("SPELLCHECK DISABLED: failed to load en_US spelling dictionary: {err}");
+            record_status(DictionaryStatus::BaseDictionaryFailed {
+                error: err.to_string(),
+            });
             None
         }
     })
@@ -86,7 +235,13 @@ fn medical_dictionary() -> Option<&'static Dictionary> {
     DICT.get_or_init(|| match Dictionary::new(MEDICAL_AFF, MEDICAL_DIC) {
         Ok(dict) => Some(dict),
         Err(err) => {
-            log::error!("failed to load medical spelling dictionary: {err}");
+            // Partial failure: base checking still works, but medical terms will
+            // be flagged. Worth surfacing -- a silently missing medical list means
+            // every drug name in a clinical note gets a red squiggle.
+            log::error!("SPELLCHECK DEGRADED: failed to load medical spelling dictionary: {err}");
+            record_status(DictionaryStatus::MedicalDictionaryFailed {
+                error: err.to_string(),
+            });
             None
         }
     })
@@ -98,6 +253,7 @@ fn medical_dictionary() -> Option<&'static Dictionary> {
 /// first UI check. This forces:
 /// * the spellbook base (`en_US`) dictionary,
 /// * the supplemental medical dictionary (when the `medical-en` feature is on),
+/// * the SymSpell fallback index used by `fast-suggest` (~136 ms measured),
 /// * harper's curated grammar dictionary (when the `grammar` feature is on) --
 ///   the dominant startup cost, since harper unpacks a large embedded FST on
 ///   first use.
@@ -110,6 +266,13 @@ fn warm_engines() {
     let _ = dictionary();
     #[cfg(feature = "medical-en")]
     let _ = medical_dictionary();
+    // Build the SymSpell fallback index here too. Otherwise its ~136 ms build
+    // lands on the first right-click that needs a fallback -- a first-interaction
+    // stall on a path that is now on by default. `fast_suggest::warm_index` is a
+    // no-op if the index is already built, and is compiled only when both features
+    // it needs are on.
+    #[cfg(all(feature = "fast-suggest", feature = "medical-en"))]
+    fast_suggest::warm_index();
     #[cfg(feature = "grammar")]
     let _ = grammar_spans("warm up");
 }
@@ -278,12 +441,54 @@ impl CheckContext {
         {
             return true;
         }
+        // A digit-qualified abbreviation whose letters-only skeleton is a known
+        // word is accepted. Keeping digits inside tokens (so `SpO2` and `56714th`
+        // work) also produces tokens like `CD3`, `CD19`, `L2` and `B12`, which
+        // are real clinical abbreviations that neither dictionary lists -- but
+        // `CD`, `L` and `B` are all known. Without this rule the digit change
+        // measured +6.8% more flags on a 60k-line clinical corpus, i.e. it traded
+        // one class of false positive for a bigger one; with it the same change
+        // measures +0.4%. See `examples/tokenizer_ab.rs`.
+        if !word.chars().any(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        let letters: String = word.chars().filter(|c| !c.is_ascii_digit()).collect();
+        !letters.is_empty()
+            && letters.chars().all(|c| c.is_alphabetic())
+            && self.known_to_some_dictionary(&letters)
+    }
+
+    /// Whether `word` is known to the base or the medical dictionary (ignoring
+    /// the personal/ignored lists, which are keyed on whole tokens).
+    fn known_to_some_dictionary(&self, word: &str) -> bool {
+        if let Some(dict) = dictionary()
+            && dict.check(word)
+        {
+            return true;
+        }
+        #[cfg(feature = "medical-en")]
+        if let Some(dict) = medical_dictionary()
+            && dict.check(word)
+        {
+            return true;
+        }
         false
     }
 
     /// Best-first suggestions for a misspelled `word`, drawing from the base
     /// dictionary and, when the `medical-en` feature is enabled, the medical list.
+    ///
+    /// With the `fast-suggest` feature the two edit passes run with spellbook's
+    /// O(N) ngram fallback disabled and a SymSpell index supplies the fallback
+    /// instead (see `spell_check/fast_suggest.rs`). Without it, behaviour is
+    /// unchanged from before that feature existed.
     fn suggestions(&self, word: &str) -> Vec<String> {
+        #[cfg(all(feature = "fast-suggest", feature = "medical-en"))]
+        if let (Some(base), Some(med)) = (dictionary(), medical_dictionary())
+            && let Some(fast) = fast_suggest::suggest(base, med, word)
+        {
+            return fast;
+        }
         #[cfg(feature = "medical-en")]
         let mut out = suggestions(word);
         #[cfg(not(feature = "medical-en"))]
@@ -292,11 +497,7 @@ impl CheckContext {
         if let Some(dict) = medical_dictionary() {
             let mut med = Vec::new();
             dict.suggest(word, &mut med);
-            for s in med {
-                if !out.contains(&s) {
-                    out.push(s);
-                }
-            }
+            fast_suggest::append_unique(&mut out, med);
         }
         out
     }
@@ -327,41 +528,113 @@ struct WordSpan {
     end: usize,
 }
 
-/// Splits `text` into word spans (maximal runs of alphabetic chars plus inner
-/// apostrophes, e.g. `don't`). Numbers and punctuation are skipped so they are
-/// never flagged.
+/// Splits `text` into word spans (maximal runs of alphabetic chars, inner
+/// apostrophes and digits, e.g. `don't`, `SpO2`). Other punctuation is skipped
+/// so it is never flagged.
+///
+/// Hyphen handling, deliberately *unchanged* from the original:
+///
+/// * **A hyphen separates words.** So a hyphenated headword is never presented
+///   to `check` whole; only its parts are. Keeping the hyphen inside tokens was
+///   implemented and measured, and rejected: on a 60k-line clinical corpus it
+///   flagged **+5.2%** more tokens, and even with two compensating fallbacks it
+///   was only −1.2%, i.e. within noise of neutral. The user's own corpus
+///   measured **+18.1%**. The gap is closed on the dictionary side instead: the
+///   generator emits every hyphen sub-part as its own headword (so `Cheyne` is
+///   now in `medical.dic`; before the 2026-12-08 regeneration, 1,274 hyphenated
+///   headwords were unreachable this way). See `examples/tokenizer_ab.rs` and
+///   `examples/hyphen_with_subparts.rs`.
+///
+/// Digit handling, deliberate and load-bearing:
+///
+/// * **Digits continue a token but a token must contain at least one letter.**
+///   So `SpO2`, `CO2` and `O2` are single tokens (they used to split into `Sp`+`2`
+///   etc., which made alphanumeric clinical tokens impossible to match even when
+///   the dictionary contained them), while bare numbers stay out of the checker:
+///   `38.4`, `120/80` and `Take 2 tablets` flag nothing.
+/// * **Leading digits are kept only for ordinal suffixes** (`th`/`st`/`nd`/`rd`,
+///   case-insensitive), so `56714th`, `1st` and `123rd` are checked as whole
+///   tokens. `en_US.aff` declares `COMPOUNDRULE n*1t` / `n*mp` precisely for
+///   these forms, and spellbook accepts `56714th` -- but the old tokenizer split
+///   it into `56714` + `th`, and `th` is flagged because it is an
+///   only-in-compound entry. A digit run with any other trailing letters is
+///   trimmed back to the letters, so `10mg` checks as `mg` (a real word) rather
+///   than as `10mg` (not a word). Flagging doses would be a false positive, and
+///   `mg`/`ml`/`kg` are already in `en_US`.
+///
+/// Note on `en_US.aff:17`'s `WORDCHARS 0123456789`: spellbook has **no**
+/// `WORDCHARS` parser (verified by diffing an `.aff` with and without the line --
+/// `check("56714th")` is `true` either way). The ordinals work through
+/// `COMPOUNDRULE`/`COMPOUNDMIN`, not `WORDCHARS`. So the keyword is inert here;
+/// it was this tokenizer that never passed digit tokens through.
 fn word_spans(text: &str) -> Vec<WordSpan> {
+    /// Ordinal suffixes that make a leading digit run part of the word. Matches
+    /// the forms `en_US.aff`'s COMPOUNDRULEs generate (`1st`, `2nd`, `3rd`,
+    /// `4th`, `56714th`).
+    const ORDINAL_SUFFIXES: [&str; 4] = ["th", "st", "nd", "rd"];
+
     let mut spans = Vec::new();
     let mut start: Option<usize> = None;
     for (i, ch) in text.char_indices() {
-        let part_of_word = ch.is_alphabetic() || ch == '\'' || ch == '\u{2019}';
+        let part_of_word = is_word_char(ch);
         match (part_of_word, start) {
             (true, None) => start = Some(i),
+            (true, Some(_)) => {}
             (false, Some(s)) => {
-                push_trimmed(&mut spans, text, s, i);
+                push_word_span(&mut spans, text, s, i, &ORDINAL_SUFFIXES);
                 start = None;
             }
-            _ => {}
+            (false, None) => {}
         }
     }
     if let Some(s) = start {
-        push_trimmed(&mut spans, text, s, text.len());
+        push_word_span(&mut spans, text, s, text.len(), &ORDINAL_SUFFIXES);
     }
     spans
 }
 
-/// Pushes the span `[s, e)` after trimming leading/trailing apostrophes so that
-/// quotes around a word aren't treated as part of it.
-fn push_trimmed(spans: &mut Vec<WordSpan>, text: &str, s: usize, e: usize) {
+fn is_word_char(c: char) -> bool {
+    c.is_alphabetic() || c == '\'' || c == '\u{2019}' || c.is_ascii_digit()
+}
+
+/// Turns the raw run `text[s..e)` into a token span, applying the digit rules
+/// documented on [`word_spans`], then trimming surrounding apostrophes.
+fn push_word_span(spans: &mut Vec<WordSpan>, text: &str, s: usize, e: usize, ordinals: &[&str]) {
     let word = &text[s..e];
-    let trimmed = word.trim_matches(|c| c == '\'' || c == '\u{2019}');
+    // Trim surrounding apostrophes: quotes around a word are not part of it.
+    // Trimming them first also keeps a leading quote from hiding a leading digit.
+    let trim = |c: char| c == '\'' || c == '\u{2019}';
+    let trimmed = word.trim_matches(trim);
     if trimmed.is_empty() {
         return;
     }
-    let lead = word.len() - word.trim_start_matches(['\'', '\u{2019}']).len();
+    let lead = word.len() - word.trim_start_matches(trim).len();
+    let mut tok_start = s + lead;
+    let mut tok = trimmed;
+
+    // A token must contain a letter: pure numbers are not spellable and must not
+    // be flagged.
+    if !tok.chars().any(|c| c.is_alphabetic()) {
+        return;
+    }
+    // Drop a leading digit run unless what follows it is an ordinal suffix.
+    let digits = tok.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 {
+        let rest = &tok[digits..];
+        let is_ordinal = ordinals
+            .iter()
+            .any(|suf| rest.len() == suf.len() && rest.eq_ignore_ascii_case(suf));
+        if !is_ordinal {
+            tok_start += digits;
+            tok = rest;
+        }
+    }
+    if tok.is_empty() || !tok.chars().any(|c| c.is_alphabetic()) {
+        return;
+    }
     spans.push(WordSpan {
-        start: s + lead,
-        end: s + lead + trimmed.len(),
+        start: tok_start,
+        end: tok_start + tok.len(),
     });
 }
 
@@ -659,6 +932,12 @@ fn grammar_spans(text: &str) -> Vec<GrammarSpan> {
 /// while typing and the recheck only fires once the field goes idle.
 const SPELLCHECK_DEBOUNCE_SECS: f64 = 0.4;
 
+/// How often (ms) the context menu re-polls while suggestions are still being
+/// computed off-thread. The worker already calls `request_repaint` when it
+/// finishes, so this is only a safety net; a slow interval avoids spinning the
+/// UI at full frame rate during a long lookup.
+const SUGGESTION_POLL_INTERVAL_MS: u64 = 50;
+
 /// Per-id cache of the misspelled spans for a given text, so spellchecking only
 /// runs when the inputs actually change (not every frame) and only after the
 /// user pauses typing. The cache key mixes the text with the
@@ -846,6 +1125,118 @@ mod background {
             .expect("spellcheck results mutex poisoned")
             .remove(&id)
             .map(|c| (c.key, c.outcome))
+    }
+
+    // ---------------------------------------------------------------------
+    // Suggestion requests
+    //
+    // `suggest` is not a lookup: spellbook's edit pass is fast, but when it finds
+    // nothing it falls back to an O(N) ngram scan of the whole word list
+    // (`spellbook/src/suggester/ngram.rs:82`). Measured in-repo
+    // (`cargo run --release --example suggest_latency`), the merged base+medical
+    // path costs ~38 ms p50 / ~84 ms p99 per word, and up to ~1.2 s for the base
+    // dictionary alone on longer words. That used to run inline on the UI thread
+    // the moment the user right-clicked, freezing the window for the whole
+    // duration. It now runs on the same worker as the check pass, and the menu
+    // shows a placeholder until the result lands.
+    // ---------------------------------------------------------------------
+
+    /// A request to compute suggestions for one clicked word.
+    pub(super) struct SuggestRequest {
+        /// Widget id (`egui::Id::value`) the menu belongs to.
+        pub id: u64,
+        /// `(word, context signature)` this request was made for. Results are
+        /// discarded if the menu has since moved to a different word.
+        pub key: u64,
+        pub word: String,
+        pub ctx: CheckContext,
+        pub egui_ctx: egui::Context,
+    }
+
+    /// A completed suggestion list, tagged with the key it was computed for.
+    struct CompletedSuggestions {
+        key: u64,
+        suggestions: Vec<String>,
+    }
+
+    fn suggestion_results() -> &'static Mutex<HashMap<u64, CompletedSuggestions>> {
+        static RESULTS: OnceLock<Mutex<HashMap<u64, CompletedSuggestions>>> = OnceLock::new();
+        RESULTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn suggest_sender() -> &'static Sender<SuggestRequest> {
+        static SENDER: OnceLock<Sender<SuggestRequest>> = OnceLock::new();
+        SENDER.get_or_init(|| {
+            let (tx, rx) = channel::<SuggestRequest>();
+            // A dedicated thread, rather than sharing the check worker's channel:
+            // the worker coalesces by keeping only the newest request per widget
+            // id, which is right for text checks but would silently drop a
+            // suggestion request that arrived in the same drain as a check. A
+            // separate thread also keeps a slow `suggest` from delaying a check.
+            std::thread::Builder::new()
+                .name("egui_spellcheck_suggest".to_owned())
+                .spawn(move || run_suggestions(rx))
+                .expect("failed to spawn egui_spellcheck suggestion thread");
+            tx
+        })
+    }
+
+    fn run_suggestions(rx: Receiver<SuggestRequest>) {
+        while let Ok(req) = rx.recv() {
+            // Drain anything already queued, keeping only the newest request per
+            // widget: if the user moved the menu to another word, computing the
+            // older one is wasted work.
+            let mut latest: HashMap<u64, SuggestRequest> = HashMap::new();
+            latest.insert(req.id, req);
+            while let Ok(next) = rx.try_recv() {
+                latest.insert(next.id, next);
+            }
+            for req in latest.into_values() {
+                // A panic while suggesting must not kill this thread: if it did,
+                // every later menu would sit on "Checking…" forever, since the
+                // UI has no other way to learn the worker is gone. Delivering an
+                // empty list instead degrades one menu to "(no suggestions)".
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    req.ctx.suggestions(&req.word)
+                }));
+                let suggestions = match outcome {
+                    Ok(v) => v,
+                    Err(_) => {
+                        log::error!("spellcheck suggestion worker panicked for {:?}", req.word);
+                        Vec::new()
+                    }
+                };
+                suggestion_results()
+                    .lock()
+                    .expect("spellcheck suggestions mutex poisoned")
+                    .insert(
+                        req.id,
+                        CompletedSuggestions {
+                            key: req.key,
+                            suggestions,
+                        },
+                    );
+                req.egui_ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Hand a suggestion request to the background thread (lazily starting it on
+    /// first call). Returns whether the request was accepted; `false` means the
+    /// worker is gone and the caller must fall back to computing inline, so the
+    /// menu can never be stranded waiting for a result that will not come.
+    pub(super) fn request_suggestions(req: SuggestRequest) -> bool {
+        suggest_sender().send(req).is_ok()
+    }
+
+    /// Take the most recent completed suggestion list for `id`, if any, along
+    /// with the key it was computed for.
+    pub(super) fn take_suggestions(id: u64) -> Option<(u64, Vec<String>)> {
+        suggestion_results()
+            .lock()
+            .expect("spellcheck suggestions mutex poisoned")
+            .remove(&id)
+            .map(|c| (c.key, c.suggestions))
     }
 }
 
@@ -1321,25 +1712,77 @@ impl<'t> SpellCheckTextEdit<'t> {
         let grammar: ClickedGrammar = ui.data(|d| d.get_temp(grammar_menu_id)).unwrap_or_default();
         let snapshot: ClipboardSnapshot = ui.data(|d| d.get_temp(clipboard_id)).unwrap_or_default();
 
-        // Spelling suggestions are computed (and cached) only when a misspelled
-        // word was actually clicked. They draw from the base and (when opted in)
-        // medical dictionary, so we compute them outside the menu closure to
-        // avoid borrowing `ctx` there. The cache is keyed by the clicked word +
-        // context signature because the menu stays open across frames and
-        // `dict.suggest` against the large medical list is expensive enough that
-        // recomputing it every frame drops the UI to a few fps.
+        // Spelling suggestions are computed only when a misspelled word was
+        // actually clicked, and (on native) on the background thread: the merged
+        // base+medical `suggest` costs tens of milliseconds p50 and can exceed a
+        // second for long words, which froze the window when it ran inline. The
+        // menu shows a placeholder until the result lands, then fills in.
+        //
+        // Results are cached keyed by the clicked word + context signature,
+        // because the menu stays open across frames.
+        let mut suggestions_pending = false;
         let sugg = if clicked.word.is_empty() {
             Vec::new()
         } else {
             let sugg_id = id.with("spell_suggestions");
+            let want_key = suggestion_key(&clicked.word, ctx_signature);
             let mut cached_sugg: CachedSuggestions =
                 ui.data(|d| d.get_temp(sugg_id)).unwrap_or_default();
             if cached_sugg.word != clicked.word || cached_sugg.signature != ctx_signature {
                 cached_sugg = CachedSuggestions {
                     word: clicked.word.clone(),
                     signature: ctx_signature,
-                    suggestions: ctx.suggestions(&clicked.word),
+                    suggestions: Vec::new(),
+                    computed: false,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    requested: false,
                 };
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                // Adopt a finished background result if it matches this word.
+                if let Some((done_key, done)) = background::take_suggestions(id.value()) {
+                    if done_key == want_key {
+                        cached_sugg.suggestions = done;
+                        cached_sugg.computed = true;
+                    }
+                    cached_sugg.requested = false;
+                }
+                // `computed` (not "is the list non-empty") is the gate: an empty
+                // suggestion list is a real answer and must not be re-fetched.
+                if !cached_sugg.computed && !cached_sugg.requested {
+                    let sent = background::request_suggestions(background::SuggestRequest {
+                        id: id.value(),
+                        key: want_key,
+                        word: clicked.word.clone(),
+                        ctx: ctx.clone(),
+                        egui_ctx: ui.ctx().clone(),
+                    });
+                    if sent {
+                        cached_sugg.requested = true;
+                    } else {
+                        // The worker thread is gone, so no result will ever
+                        // arrive. Compute inline rather than strand the menu on
+                        // the placeholder. This is the slow path we are trying to
+                        // avoid, but it only happens when offloading is
+                        // impossible, and it is strictly better than a menu that
+                        // never fills in.
+                        cached_sugg.suggestions = ctx.suggestions(&clicked.word);
+                        cached_sugg.computed = true;
+                    }
+                }
+                suggestions_pending = !cached_sugg.computed;
+                ui.data_mut(|d| d.insert_temp(sugg_id, cached_sugg.clone()));
+            }
+            // Wasm has no worker thread, so compute inline and accept the stall.
+            // Gate on `computed`, exactly as the native path does: an empty list is
+            // a real answer, and testing `suggestions.is_empty()` instead would
+            // re-run the (expensive, and here single-threaded) lookup on every frame
+            // the menu stays open for a word that has no suggestions.
+            #[cfg(target_arch = "wasm32")]
+            if !cached_sugg.computed {
+                cached_sugg.suggestions = ctx.suggestions(&clicked.word);
+                cached_sugg.computed = true;
                 ui.data_mut(|d| d.insert_temp(sugg_id, cached_sugg.clone()));
             }
             cached_sugg.suggestions
@@ -1379,7 +1822,20 @@ impl<'t> SpellCheckTextEdit<'t> {
                 ui.label(egui::RichText::new("Fix typo:").weak());
 
                 let mut replacement: Option<String> = None;
-                if sugg.is_empty() {
+                if suggestions_pending {
+                    // Suggestions are still being computed off-thread. The worker
+                    // calls `request_repaint` when it finishes, so this is only a
+                    // safety net in case that wake-up is ever lost (e.g. the
+                    // worker thread is gone and the send was dropped). Polled
+                    // slowly on purpose: a bare `request_repaint()` here would
+                    // spin the UI at full frame rate for the whole lookup.
+                    ui.spinner();
+                    ui.label(egui::RichText::new("Checking…").weak().italics());
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(
+                            SUGGESTION_POLL_INTERVAL_MS,
+                        ));
+                } else if sugg.is_empty() {
                     ui.label("(no suggestions)");
                 }
                 for s in sugg.iter().take(8) {
@@ -1545,6 +2001,33 @@ struct CachedSuggestions {
     /// valid for; invalidates the cache when the enabled dictionaries change.
     signature: u64,
     suggestions: Vec<String>,
+    /// A definitive answer has arrived for `(word, signature)` — possibly an
+    /// empty list, which is a real answer ("no suggestions") and must not be
+    /// re-requested. Distinguishing "not yet computed" from "computed, empty" is
+    /// the whole point of this flag: inferring it from `suggestions.is_empty()`
+    /// would re-dispatch an expensive lookup every frame for any word with no
+    /// suggestions, which is exactly the cost this cache exists to avoid.
+    ///
+    /// Used on every target, not only native: the `wasm32` inline path consults it
+    /// too, so a word that legitimately has no suggestions is not recomputed on
+    /// every frame the menu is open.
+    computed: bool,
+    /// A request for `(word, signature)` has been dispatched and its result has
+    /// not been adopted yet. Prevents re-dispatching on every frame while the
+    /// (slow) lookup is in flight. Cleared when the result arrives or when the
+    /// target word/context changes.
+    ///
+    /// Native-only: only the background worker has an in-flight request to track,
+    /// since the `wasm32` path computes synchronously.
+    #[cfg(not(target_arch = "wasm32"))]
+    requested: bool,
+}
+
+/// Key tying an in-flight suggestion request to the `(word, context)` it was
+/// made for, so a late result for a word the menu has moved off is discarded
+/// rather than shown under the wrong word.
+fn suggestion_key(word: &str, signature: u64) -> u64 {
+    hash_text(word) ^ signature.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 /// Replaces the byte range `[start, end)` of `text` with `to`.
@@ -1802,12 +2285,272 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn dictionary_loads() {
+    fn background_worker_reports_suggestions() {
+        use std::time::{Duration, Instant};
+
+        // The context menu hands suggestion work to the background thread so the
+        // UI never blocks on it. This asserts the round trip actually delivers a
+        // usable result tagged with the right key -- i.e. the menu will fill in
+        // rather than sit on the placeholder forever.
+        let id = 0x5166_5E57_u64;
+        let key = 0xABCD_EF01_u64;
+        background::request_suggestions(background::SuggestRequest {
+            id,
+            key,
+            word: "recieve".to_owned(),
+            ctx: ctx(),
+            egui_ctx: egui::Context::default(),
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let (done_key, suggestions) = loop {
+            if let Some(res) = background::take_suggestions(id) {
+                break res;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "suggestion worker did not report a result in time"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+
+        assert_eq!(done_key, key, "result must carry the requested key");
+        assert!(
+            suggestions.iter().any(|s| s == "receive"),
+            "worker must return real suggestions, got {suggestions:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn suggestion_result_key_mismatch_is_discardable() {
+        // The menu discards a result whose key does not match the word currently
+        // under the cursor. Verify keys are distinct per word so a stale result
+        // cannot be shown under the wrong word.
+        let a = suggestion_key("recieve", 7);
+        let b = suggestion_key("recieve", 8); // different context
+        let c = suggestion_key("adress", 7); // different word
+        assert_ne!(a, b, "context change must invalidate a cached suggestion");
+        assert_ne!(a, c, "word change must invalidate a cached suggestion");
+        assert_eq!(a, suggestion_key("recieve", 7), "must be deterministic");
+    }
+
+    #[test]
+    fn dictionary_status_reports_healthy_after_load() {
+        // The bundled dictionaries must parse. If this ever fails, a dictionary
+        // artifact is corrupt and *all* spell-checking is silently off -- which
+        // is exactly the failure mode this status API exists to make visible.
         assert!(
             dictionary().is_some(),
             "embedded en_US dictionary must load"
         );
+        // Build every enabled engine *synchronously*. This used to call
+        // `prewarm()` and poll until the status left `NotLoaded` -- but the
+        // `dictionary()` call above already sets it to `Ok`, so the poll exited
+        // before the background thread had parsed the medical list, and the
+        // test passed even with a medical.aff that fails to parse (verified by
+        // mutation when run in isolation).
+        warm_engines();
+        let status = dictionary_status();
+        assert!(
+            matches!(status, DictionaryStatus::Ok),
+            "bundled dictionaries must parse cleanly, got {status:?}"
+        );
+        assert!(status.is_ok());
+        assert!(!status.is_total_failure());
+    }
+
+    #[test]
+    fn fail_open_when_base_dictionary_is_unavailable() {
+        // The contract: if the base dictionary cannot be consulted, nothing may
+        // be flagged. A false "misspelled" on every word would make the widget
+        // unusable, so failing open is deliberate -- this test pins it.
+        let c = ctx();
+        // LIMITATION (review 2026-12-08): this does NOT exercise the fail-open
+        // branch. `dictionary()` is a OnceLock over embedded data and cannot be
+        // forced to None, so the first assertion is vacuous whenever the
+        // dictionary loads -- verified by mutation: changing the `None => return
+        // true` arm to `return false` leaves this test green. Making it
+        // discriminate needs `is_correct` to take the dictionary as a parameter.
+        // What it does check: `is_correct` does not panic and the memo agrees.
+        assert!(
+            c.is_correct("definitelynotaword") || dictionary().is_some(),
+            "with a loaded dictionary this word is flagged; with none it must fail open"
+        );
+        // And the memoized path must agree with the direct one.
+        let mut memo = HashMap::new();
+        assert_eq!(
+            c.is_correct_memo("definitelynotaword", &mut memo),
+            c.is_correct("definitelynotaword")
+        );
+    }
+
+    #[test]
+    fn dictionary_parse_failures_are_reproducible_from_malformed_input() {
+        // Documents *which* malformed inputs actually break `Dictionary::new`,
+        // because the intuition ("one bad word line kills the dictionary") is
+        // wrong: spellbook tolerates malformed `.dic` entry lines and even a
+        // wrong word-count header, but a malformed `.aff` rule line is fatal.
+        // Knowing this matters because a fatal parse failure disables all
+        // checking via fail-open -- so the generator's output must be validated
+        // on the .aff side especially.
+        let good = Dictionary::new(EN_US_AFF, EN_US_DIC);
+        assert!(good.is_ok(), "bundled aff+dic must parse: {good:?}");
+
+        // Fatal: an .aff rule whose declared row count does not match.
+        let bad_aff_rows = EN_US_AFF.replacen("SFX S Y 4", "SFX S Y 99", 1);
+        assert!(
+            Dictionary::new(&bad_aff_rows, EN_US_DIC).is_err(),
+            "a mismatched .aff row count must be a hard parse error"
+        );
+
+        // Fatal: an .aff rule with the wrong number of arguments.
+        let bad_aff_arity = EN_US_AFF.replacen("REP a ei", "REP a", 1);
+        assert!(
+            Dictionary::new(&bad_aff_arity, EN_US_DIC).is_err(),
+            "a malformed .aff rule must be a hard parse error"
+        );
+
+        // Fatal: an unparseable numeric argument.
+        let bad_aff_num = EN_US_AFF.replacen("COMPOUNDMIN 1", "COMPOUNDMIN notanumber", 1);
+        assert!(
+            Dictionary::new(&bad_aff_num, EN_US_DIC).is_err(),
+            "a non-numeric .aff argument must be a hard parse error"
+        );
+
+        // Fatal: an empty .dic (no word-count header).
+        assert!(
+            Dictionary::new(EN_US_AFF, "").is_err(),
+            "an empty .dic must be a hard parse error"
+        );
+
+        // NOT fatal, and this is the surprising part: a malformed *entry* line
+        // and a wrong word-count header are both tolerated by spellbook. So a
+        // corrupted word list can silently lose entries without any error at
+        // all -- which is why the count assertions below matter.
+        let mut lines: Vec<&str> = EN_US_DIC.lines().take(50).collect();
+        lines[3] = "!!!bad!!!/~~~~";
+        let tolerated: String = lines.join("\n");
+        assert!(
+            Dictionary::new(EN_US_AFF, &tolerated).is_ok(),
+            "spellbook tolerates a malformed entry line (documented behaviour)"
+        );
+
+        // Also NOT fatal: an unknown .aff keyword is silently ignored. Recorded
+        // here so nobody assumes a typo'd keyword will be caught by the parser.
+        let unknown_kw = format!("{EN_US_AFF}\nBOGUSKEYWORD 42\n");
+        assert!(
+            Dictionary::new(&unknown_kw, EN_US_DIC).is_ok(),
+            "spellbook silently ignores unknown .aff keywords"
+        );
+    }
+
+    #[test]
+    fn bundled_dictionaries_have_expected_shape() {
+        // A cheap guard against a truncated or mis-generated artifact, which the
+        // tolerant parser above would otherwise accept silently.
+        let en_lines: Vec<&str> = EN_US_DIC.lines().collect();
+        assert!(en_lines.len() > 40_000, "en_US.dic looks truncated");
+        #[cfg(not(feature = "medical-en"))]
+        let checks: Vec<(&str, Vec<&str>)> = vec![("en_US.dic", en_lines)];
+        #[cfg(feature = "medical-en")]
+        let mut checks: Vec<(&str, Vec<&str>)> = vec![("en_US.dic", en_lines)];
+        #[cfg(feature = "medical-en")]
+        checks.push(("medical.dic", MEDICAL_DIC.lines().collect()));
+        // The declared word count must match the number of entries that follow.
+        //
+        // `medical.dic` now opens with a `#`-prefixed provenance header (UMLS
+        // release, source SABs, run date, entry count) written by the generator,
+        // so the count is NOT necessarily the first line. spellbook skips `#`
+        // lines before the count and between entries (`aff/parser.rs`,
+        // `Lines::new` / `advance_line`), so this test has to mirror that or it
+        // would reject a dictionary the engine loads fine. `;` or `//` comments
+        // would NOT be skipped -- `#` is the only safe marker.
+        for (name, lines) in checks {
+            let mut i = 0;
+            while i < lines.len() && lines[i].trim_start().starts_with('#') {
+                i += 1;
+            }
+            let header = i;
+            let declared: usize = lines[i]
+                .trim()
+                .parse()
+                .unwrap_or_else(|e| panic!("{name} count line must be a number: {e}"));
+            // Entries are everything after the count line, minus blank lines and
+            // any `#` comments interleaved in the body.
+            let body = &lines[i + 1..];
+            let actual = body
+                .iter()
+                .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+                .count();
+            assert_eq!(
+                declared, actual,
+                "{name} declares {declared} words but has {actual} -- \
+                 a truncated artifact parses fine and silently loses words"
+            );
+            // No entry may itself begin with '#': spellbook would drop it
+            // silently, so the count would still match while a word went missing.
+            let hashy: Vec<&str> = body
+                .iter()
+                .filter(|l| l.trim_start().starts_with('#'))
+                .copied()
+                .collect();
+            assert!(
+                hashy.is_empty(),
+                "{name}: {header} header comment(s) expected, found {} interleaved: {hashy:?}",
+                hashy.len()
+            );
+        }
+    }
+
+    #[cfg(feature = "medical-en")]
+    #[test]
+    fn provenance_header_is_never_treated_as_vocabulary() {
+        // The generator writes a `#`-comment provenance header above the count
+        // line. spellbook skips it, but anything that parses the `.dic` itself has
+        // to as well -- `fast_suggest::MedicalIndex::build` builds its own SymSpell
+        // index and, when it skipped only one line, indexed the header fragments and
+        // the count itself as vocabulary: `suggest("27757")` returned `["27756"]`.
+        // This pins the fix.
+        let entries: Vec<&str> = dic_entry_lines(MEDICAL_DIC).collect();
+        assert!(
+            !entries.iter().any(|l| l.trim_start().starts_with('#')),
+            "no header comment may survive as an entry"
+        );
+        let first = entries.first().copied().unwrap_or("");
+        assert!(
+            first.trim().parse::<usize>().is_err(),
+            "the first entry must be a word, not the word-count line (got {first:?})"
+        );
+        // The declared count must equal the number of entry lines the shared
+        // helper produces -- i.e. the helper agrees with the file's own bookkeeping.
+        let declared: usize = MEDICAL_DIC
+            .lines()
+            .find(|l| !l.trim_start().starts_with('#'))
+            .and_then(|l| l.trim().parse().ok())
+            .expect("a count line must exist");
+        assert_eq!(
+            declared,
+            entries.len(),
+            "dic_entry_lines must yield exactly the declared number of entries"
+        );
+        // And the count line must not be reachable as a suggestion term.
+        #[cfg(feature = "fast-suggest")]
+        {
+            let count = declared.to_string();
+            let sugg = fast_suggest::suggest(
+                dictionary().expect("en_US"),
+                medical_dictionary().expect("medical"),
+                &count,
+            )
+            .unwrap_or_default();
+            assert!(
+                !sugg.contains(&count),
+                "the word-count line {count:?} must not be a suggestion term, got {sugg:?}"
+            );
+        }
     }
 
     #[cfg(feature = "medical-en")]
@@ -1816,6 +2559,154 @@ mod tests {
         assert!(
             medical_dictionary().is_some(),
             "embedded medical dictionary must load"
+        );
+    }
+
+    #[cfg(feature = "medical-en")]
+    #[test]
+    fn regenerated_dictionary_accepts_clinical_vocabulary() {
+        // Pins the *purpose* of the 2026-12-08 regeneration, through the real
+        // engine (`CheckContext::is_correct`, i.e. what the widget actually calls)
+        // rather than a Python model of spellbook. Each group is a class the old
+        // shipped dictionary got wrong.
+        let c = ctx();
+
+        // 1. Curated clinical abbreviations. The previous dictionary rejected
+        //    `DKA` while accepting `BAU`, `Sus` and `jealosy`.
+        for abbr in [
+            "DKA", "CBC", "NPO", "PRN", "TID", "HCV", "NICU", "G6P", "BM", "COPD", "WBC",
+        ] {
+            assert!(c.is_correct(abbr), "{abbr:?} must be accepted");
+        }
+
+        // 2. Digit-bearing clinical tokens. The digit-preserving tokenizer is only
+        //    safe now that the dictionary has digit-bearing headwords (914 of them);
+        //    before the regeneration it had exactly one.
+        for token in ["HbA1c", "SpO2", "CD4", "CYP3A4", "B12", "brca1"] {
+            assert!(c.is_correct(token), "{token:?} must be accepted");
+        }
+
+        // 3. Lower-case clinical words. spellbook does not accept a lower-case
+        //    input for a capitalised headword, so the generator de-capitalises
+        //    instead of the runtime paying `check_lower_as_title`'s 1.4x.
+        for word in ["eclampsia", "hypospadias"] {
+            assert!(c.is_correct(word), "{word:?} must be accepted");
+        }
+
+        // 4. Curly apostrophe (U+2019), which is what dictation emits. Handled by
+        //    ICONV in medical.aff, so it needs the real affix file to prove.
+        assert!(
+            c.is_correct("Tourette\u{2019}s"),
+            "a typographic apostrophe must be accepted"
+        );
+    }
+
+    #[cfg(feature = "medical-en")]
+    #[test]
+    fn regenerated_dictionary_rejects_known_typos() {
+        // The dangerous direction: a false accept is worse than a false flag, so
+        // these misspellings must stay rejected. They were all headwords in the
+        // previously shipped dictionary.
+        let c = ctx();
+        for typo in [
+            "https",
+            "muscule",
+            "acetominophen",
+            "anethesia",
+            "repetive",
+            "Posiitve",
+            "Meningtitis",
+            "endocervial",
+            "Ecrrine",
+            "obophenotype",
+            "retrahydrocortisol",
+            "MLIntravesical",
+            "jealosy",
+        ] {
+            assert!(!c.is_correct(typo), "{typo:?} must be REJECTED");
+        }
+        // `gamma-delat`: assert the tokenised form, because that is what the
+        // widget checks -- the tokenizer splits on '-' before `is_correct` is
+        // ever called. (spellbook 0.4.2 *does* honour medical.aff's `BREAK -`
+        // for a whole hyphenated word, but the widget never passes one.)
+        assert!(
+            tokens("gamma-delat").iter().any(|t| !c.is_correct(t)),
+            "at least one half of \"gamma-delat\" must be flagged"
+        );
+    }
+
+    #[cfg(feature = "medical-en")]
+    #[test]
+    fn medical_dictionary_parses_in_the_real_engine() {
+        // The highest-stakes check in this module. `medical_dictionary()` swallows
+        // the parse error and returns None, and `is_correct` then fails *open* --
+        // so a dictionary that fails to parse does not crash, it silently disables
+        // ALL medical spell-checking. Assert on `Dictionary::new` directly rather
+        // than through the fail-open accessor.
+        let dict = Dictionary::new(MEDICAL_AFF, MEDICAL_DIC);
+        assert!(
+            dict.is_ok(),
+            "Dictionary::new(MEDICAL_AFF, MEDICAL_DIC) failed: {dict:?}"
+        );
+        let dict = dict.unwrap();
+
+        // The `#` provenance header must actually be skipped by spellbook 0.4.2.
+        // If the generator ever emits `;` or `//` instead, the parser treats the
+        // comment as the word-count line and the whole dictionary breaks -- so
+        // assert against the real header bytes, not just that loading worked.
+        let first = MEDICAL_DIC.lines().next().unwrap_or("");
+        assert!(
+            first.starts_with('#'),
+            "medical.dic must open with a '#' provenance comment, found {first:?}"
+        );
+        for line in MEDICAL_DIC.lines().take(12) {
+            assert!(
+                !line.trim_start().starts_with(';') && !line.trim_start().starts_with("//"),
+                "unsupported comment marker in header: {line:?}"
+            );
+        }
+
+        // A real medical word the base English dictionary does NOT know, so this
+        // proves the medical layer specifically is live.
+        assert!(
+            dict.check("alveolus"),
+            "known medical headword 'alveolus' must pass check()"
+        );
+        // ...and a non-word must fail. Asserting only "good word passes" would
+        // also pass against a dictionary that accepts everything.
+        assert!(
+            !dict.check("zzqxvptkn"),
+            "a nonsense token must be rejected by the medical dictionary"
+        );
+        // The NEW affix flags must be live, not just the headword list. Each of
+        // these inflected forms exists ONLY as an affix expansion of a flagged
+        // headword, so a dictionary that loaded the words but failed to parse the
+        // new SFX rules would fail here. (The previous shipped .aff declared only
+        // S and M; the regenerated one adds I/E/U/G/X.)
+        for (inflected, headword) in [
+            ("alveoli", "alveolus"),            // SFX I  -us -> -i
+            ("acetabula", "acetabulum"),        // SFX U  -um -> -a
+            ("acrochorda", "acrochordon"),      // SFX U  -on -> -a
+            ("areolae", "areola"),              // SFX E  -a  -> -ae
+            ("dermatoses", "dermatosis"),       // SFX G  -sis -> -ses
+            ("pneumothoraces", "pneumothorax"), // SFX X  -x  -> -ces
+            ("adenomas", "adenoma"),            // SFX S  (pre-existing)
+        ] {
+            assert!(
+                dict.check(headword),
+                "headword {headword:?} must be present"
+            );
+            assert!(
+                dict.check(inflected),
+                "{inflected:?} must be accepted as an affix expansion of {headword:?} \
+                 -- if this fails the new SFX rules did not parse"
+            );
+        }
+        // And the affix must not be a blanket accept: a form the rules do not
+        // generate stays rejected.
+        assert!(
+            !dict.check("alveoluss"),
+            "a nonsense plural must stay rejected"
         );
     }
 
@@ -1901,12 +2792,247 @@ mod tests {
 
     #[test]
     fn word_spans_skip_numbers_and_punctuation() {
+        // Numbers and punctuation are skipped, including the hyphen.
         let text = "Take 2 tablets, twice-daily.";
         let words: Vec<&str> = word_spans(text)
             .into_iter()
             .map(|s| &text[s.start..s.end])
             .collect();
         assert_eq!(words, vec!["Take", "tablets", "twice", "daily"]);
+    }
+
+    #[test]
+    fn hyphens_separate_words() {
+        // Hyphen-as-separator is the SHIPPED behaviour and is deliberately kept.
+        // Keeping the hyphen inside tokens was implemented and measured, and
+        // rejected on false-positive cost (+5.2% flags on a 60k-line clinical
+        // corpus, +18.1% on the user's own corpus; only ~neutral even with two
+        // compensating fallbacks). See `examples/tokenizer_ab.rs`.
+        assert_eq!(tokens("Cheyne-Stokes"), vec!["Cheyne", "Stokes"]);
+        assert_eq!(tokens("well-being"), vec!["well", "being"]);
+        assert_eq!(tokens("mother-in-law"), vec!["mother", "in", "law"]);
+        assert_eq!(tokens("a--b"), vec!["a", "b"]);
+        assert_eq!(tokens("-leading"), vec!["leading"]);
+        assert_eq!(tokens("trailing-"), vec!["trailing"]);
+        assert_eq!(tokens("foo - bar"), vec!["foo", "bar"]);
+    }
+
+    #[cfg(feature = "medical-en")]
+    #[test]
+    fn hyphenated_headwords_are_reachable_via_sub_parts() {
+        // This test used to pin a KNOWN GAP: the medical list stored hyphenated
+        // headwords as single entries, the tokenizer split on `-`, and so no such
+        // token ever reached `check`. The gap is now CLOSED from the dictionary
+        // side -- the generator emits the sub-parts of a hyphenated compound as
+        // their own entries (see `emit_hyphen_sub_parts` in the generator), which
+        // is exactly the remedy this test pointed at.
+        //
+        // It asserts the closed state, and it fails if the sub-parts disappear,
+        // which is the opposite polarity from the old version. `Cheyne-Stokes`
+        // itself is no longer a headword; `Cheyne` is (medical.dic) and `Stokes`
+        // is (en_US.dic), so the whole phrase resolves from its parts.
+        let c = ctx();
+        assert!(
+            c.is_correct("Cheyne"),
+            "`Cheyne` must be a headword now, or the hyphen sub-part emission regressed"
+        );
+        assert!(
+            c.is_correct("Stokes"),
+            "`Stokes` must be accepted (it lives in en_US.dic)"
+        );
+        // The tokenizer still splits on '-', and that is what makes the sub-parts
+        // the load-bearing entries rather than the compound. spellbook 0.4.2 does
+        // honour medical.aff's `BREAK -` (checker.rs `spell_break`), but only
+        // within ONE dictionary and only for a whole hyphenated input, which the
+        // widget never produces -- and `Cheyne` (medical) + `Stokes` (en_US) live
+        // in different dictionaries, so BREAK could not join them anyway. The
+        // app's flow is tokenise-then-check each part; assert that flow.
+        assert_eq!(tokens("Cheyne-Stokes"), vec!["Cheyne", "Stokes"]);
+        assert!(
+            tokens("Cheyne-Stokes").iter().all(|t| c.is_correct(t)),
+            "every token of the hyphenated phrase must check clean"
+        );
+    }
+
+    #[cfg(feature = "medical-en")]
+    #[test]
+    fn hyphen_splitting_does_not_flag_common_english_compounds() {
+        // The reason splitting is affordable at all: en_US resolves ordinary
+        // English compounds from its own BREAK/compound rules, so each half
+        // checks clean. This is what keeps the hyphen-as-separator false-positive
+        // rate low, and it is why the medical list -- which has no such rules --
+        // is the only place the gap bites.
+        let c = ctx();
+        for text in ["well-being", "mother-in-law", "acute-on-chronic"] {
+            for token in tokens(text) {
+                assert!(
+                    c.is_correct(token),
+                    "{text} -> {token:?} must not be flagged"
+                );
+            }
+        }
+    }
+
+    /// Helper: the token strings `word_spans` extracts from `text`.
+    fn tokens(text: &str) -> Vec<&str> {
+        word_spans(text)
+            .into_iter()
+            .map(|s| &text[s.start..s.end])
+            .collect()
+    }
+
+    #[test]
+    fn digits_are_kept_inside_alphanumeric_tokens() {
+        // Clinical tokens that used to split (`SpO2` -> `Sp` + `2`) and so could
+        // never match a dictionary entry, however complete the dictionary was.
+        assert_eq!(tokens("SpO2"), vec!["SpO2"]);
+        assert_eq!(tokens("CO2"), vec!["CO2"]);
+        assert_eq!(tokens("O2 sat"), vec!["O2", "sat"]);
+        assert_eq!(tokens("a1b2c3"), vec!["a1b2c3"]);
+    }
+
+    #[test]
+    fn bare_numbers_are_never_tokenized_or_flagged() {
+        // A token must contain a letter. Vitals are full of bare numbers, and
+        // flagging them would be pure noise.
+        assert!(tokens("38.4").is_empty());
+        assert!(tokens("120/80").is_empty());
+        assert!(tokens("99999").is_empty());
+        assert_eq!(tokens("Temp 38.4 C"), vec!["Temp", "C"]);
+        assert_eq!(tokens("BP 120/80"), vec!["BP"]);
+        // And the whole note flags nothing when every word is spelled correctly.
+        let text = "Temp 38.4 C, HR 110, BP 120/80.";
+        let flagged: Vec<&str> = tokens(text)
+            .into_iter()
+            .filter(|w| !is_correct(w))
+            .collect();
+        assert_eq!(flagged, Vec::<&str>::new(), "vitals must not be flagged");
+    }
+
+    #[test]
+    fn ordinal_numbers_are_kept_whole() {
+        // `en_US.aff` declares COMPOUNDRULE n*1t / n*mp for exactly these forms.
+        // Splitting them produced a `th` token, which is an only-in-compound entry
+        // and was therefore flagged as a misspelling.
+        for text in ["1st", "2nd", "3rd", "4th", "56714th", "100TH"] {
+            assert_eq!(tokens(text).len(), 1, "{text} must be one token");
+        }
+        assert_eq!(tokens("56714th"), vec!["56714th"]);
+        assert_eq!(tokens("the 2nd degree"), vec!["the", "2nd", "degree"]);
+        // The regression this fixes: a bare `th` is flagged, an ordinal is not.
+        assert!(
+            !is_correct("th"),
+            "bare 'th' is only-in-compound and should be flagged"
+        );
+        assert!(is_correct("56714th"), "the ordinal must check as a whole");
+        let flagged: Vec<&str> = tokens("56714th")
+            .into_iter()
+            .filter(|w| !is_correct(w))
+            .collect();
+        assert!(
+            flagged.is_empty(),
+            "ordinal must not be flagged: {flagged:?}"
+        );
+    }
+
+    #[test]
+    fn leading_digits_are_stripped_unless_ordinal() {
+        // `10mg` must check as `mg` (a real word), not as `10mg` (not a word).
+        // Keeping the digits here would turn every dose in a note into a
+        // false positive.
+        assert_eq!(tokens("10mg"), vec!["mg"]);
+        assert_eq!(tokens("500 mg"), vec!["mg"]);
+        assert_eq!(tokens("650mg BID"), vec!["mg", "BID"]);
+        assert!(is_correct("mg"), "mg is in en_US and must stay correct");
+        // A digit run in the middle of a word is kept (it is inside the token).
+        assert_eq!(tokens("q6h"), vec!["q6h"]);
+    }
+
+    #[test]
+    fn digit_tokenizing_adds_no_false_positives() {
+        // The property that matters is that the digit rules contribute nothing:
+        // no token *derived from a digit construct* may be flagged. Asserting on
+        // the whole note would be brittle, since whether `lisinopril` or `Meds`
+        // is in the bundled dictionaries is the dictionary owner's business and
+        // changes between regenerations.
+        let text = "Temp 38.4 C, HR 110, BP 120/80. Meds: lisinopril 10mg daily \
+                    and metformin 500 mg BID. Follow up on the 56714th day. \
+                    Dx 2nd degree burn on the 1st. Take 2 tablets.";
+        let flagged: Vec<&str> = tokens(text)
+            .into_iter()
+            .filter(|w| !is_correct(w))
+            .collect();
+        let digit_derived: Vec<&&str> = flagged
+            .iter()
+            .filter(|w| w.chars().any(|c| c.is_ascii_digit()))
+            .collect();
+        assert!(
+            digit_derived.is_empty(),
+            "digit-derived tokens must never be flagged, got {digit_derived:?}"
+        );
+        // Specifically: the dose and ordinal constructs produce no flags.
+        for fragment in ["10mg", "500 mg", "56714th", "2nd", "1st", "38.4", "120/80"] {
+            let f: Vec<&str> = tokens(fragment)
+                .into_iter()
+                .filter(|w| !is_correct(w))
+                .collect();
+            assert!(f.is_empty(), "{fragment:?} should flag nothing, got {f:?}");
+        }
+    }
+
+    #[test]
+    fn spans_land_on_char_boundaries_with_multibyte_text() {
+        // Every span must be a valid byte range: `é` is two bytes and `日本語`
+        // three each, so a naive byte offset would panic on slicing.
+        for text in [
+            "café",
+            "naïve",
+            "日本語",
+            "café 38.4°C",
+            "“quoted”",
+            "don’t",
+            "aé1",
+            "é56714th",
+        ] {
+            for span in word_spans(text) {
+                assert!(
+                    text.is_char_boundary(span.start) && text.is_char_boundary(span.end),
+                    "span {span:?} in {text:?} is not on char boundaries"
+                );
+                assert!(span.start < span.end, "span must be non-empty");
+                assert!(
+                    span.end <= text.len(),
+                    "span {span:?} runs past the end of {text:?}"
+                );
+                // Slicing must not panic.
+                let _ = &text[span.start..span.end];
+            }
+        }
+        // Non-ASCII letters are still words, and digits attach to them.
+        assert_eq!(tokens("café"), vec!["café"]);
+        assert_eq!(tokens("日本語"), vec!["日本語"]);
+        assert_eq!(tokens("é56714th"), vec!["é56714th"]);
+    }
+
+    #[test]
+    fn tokenizer_is_byte_offset_correct_with_multibyte_leads() {
+        // A multibyte char before a token must shift the token's offsets, not
+        // merely its content -- the context menu slices by these offsets. The
+        // lead-in must be a non-letter, since `é` is itself alphabetic and so
+        // forms its own token.
+        let text = "“SpO2";
+        let spans = word_spans(text);
+        assert_eq!(spans.len(), 1, "the smart quote is not part of the word");
+        assert_eq!(&text[spans[0].start..spans[0].end], "SpO2");
+        assert_eq!(
+            spans[0].start,
+            "“".len(),
+            "offset must skip the 3-byte quote"
+        );
+        // A multibyte letter inside the token keeps the span contiguous.
+        let text2 = "café 56714th";
+        let t2: Vec<&str> = tokens(text2);
+        assert_eq!(t2, vec!["café", "56714th"]);
     }
 
     #[test]
@@ -1936,9 +3062,7 @@ mod tests {
         // en_US dictionary rejects and assert that the feature makes it valid
         // for every widget without per-widget configuration.
         let base = dictionary().expect("en_US dictionary must load");
-        let word = MEDICAL_DIC
-            .lines()
-            .skip(1) // first line is the Hunspell word count
+        let word = dic_entry_lines(MEDICAL_DIC)
             .map(|line| line.split('/').next().unwrap_or(line).trim()) // drop affix flags
             .find(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_alphabetic()) && !base.check(w))
             .expect("medical list should contain a word the base dictionary rejects");
@@ -1986,6 +3110,131 @@ mod tests {
         assert!(
             sugg.iter().any(|s| s == "receive"),
             "expected 'receive' among suggestions, got {sugg:?}"
+        );
+    }
+
+    #[cfg(feature = "fast-suggest")]
+    #[test]
+    fn fast_suggest_path_is_active_when_feature_is_on() {
+        assert!(
+            fast_suggest::enabled(),
+            "`fast-suggest` is enabled, so the SymSpell index must be live"
+        );
+    }
+
+    #[cfg(all(feature = "fast-suggest", feature = "medical-en"))]
+    #[test]
+    fn fast_suggest_recovers_what_the_edit_pass_misses() {
+        // The whole point of the SymSpell index is to replace spellbook's O(N)
+        // ngram fallback, which fires exactly when the edit pass finds nothing.
+        // So the test that discriminates "wired up" from "compiled but inert" is:
+        // find a typo the edit pass cannot resolve at all, and show the fast path
+        // still returns the correct word.
+        //
+        // The case is derived at runtime rather than hardcoded, because the
+        // bundled medical `.dic` is regenerated out-of-band and a literal typo
+        // would rot.
+        //
+        // Strategy note: this used to corrupt by transposing characters 2 and 3.
+        // That stopped discriminating the moment the regenerated dictionary got
+        // denser -- with ~27.8k headwords a single transposition is nearly always
+        // within edit distance 1 of *some* entry, so spellbook's edit pass always
+        // finds something and the fallback never fires (measured: 0 of 22,821
+        // transposition candidates were edit-pass-silent, versus 30 of 21,910 for
+        // the previous dictionary). Deleting a character still discriminates:
+        // 221 edit-silent cases, all recovered. So the corruption is now a
+        // deletion, and the scan is bounded rather than prefix-limited so it does
+        // not depend on where the dictionary happens to sort.
+        let base = dictionary().expect("en_US must load");
+        let med = medical_dictionary().expect("medical must load");
+        let edit_only = |d: &Dictionary, w: &str| {
+            let mut v = Vec::new();
+            d.suggester()
+                .with_ngram_suggestions(false)
+                .suggest(w, &mut v);
+            v
+        };
+        let mut proven = 0usize;
+        let mut silent = 0usize;
+        let mut checked = 0usize;
+        for line in dic_entry_lines(MEDICAL_DIC) {
+            if proven >= 20 {
+                break;
+            }
+            let truth = line.split('/').next().unwrap_or("").trim();
+            let chars: Vec<char> = truth.chars().collect();
+            if chars.len() < 8 || !chars.iter().all(|c| c.is_ascii_alphabetic()) {
+                continue;
+            }
+            // Drop one interior character -- a plain "missing letter" typo.
+            let mut typo_chars = chars.clone();
+            typo_chars.remove(chars.len() / 2);
+            let typo: String = typo_chars.into_iter().collect();
+            checked += 1;
+            // Only useful if neither edit pass can help at all.
+            if !edit_only(base, &typo).is_empty() || !edit_only(med, &typo).is_empty() {
+                continue;
+            }
+            silent += 1;
+            let fast = fast_suggest::suggest(base, med, &typo).unwrap_or_default();
+            assert!(
+                fast.iter().any(|s| s.eq_ignore_ascii_case(truth)),
+                "fast path must recover {truth:?} from {typo:?}, got {fast:?}"
+            );
+            proven += 1;
+        }
+        assert!(
+            checked > 100,
+            "only {checked} candidates scanned -- the corpus filter is too strict \
+             and the test has stopped discriminating"
+        );
+        assert!(
+            proven > 0,
+            "no fallback-only case found in {checked} candidates ({silent} were \
+             edit-pass-silent) -- the test has stopped discriminating and should \
+             be revisited"
+        );
+    }
+
+    #[cfg(all(feature = "fast-suggest", feature = "medical-en"))]
+    #[test]
+    fn fast_suggest_never_invents_a_drug_name_for_an_english_typo() {
+        // Safety property: the index is medical-only, so if it ever fired for an
+        // ordinary English typo it could offer a drug name as a "correction".
+        // It must only fire when the edit passes are silent, and the edit passes
+        // are never silent on real English typos.
+        let base = dictionary().unwrap();
+        let med = medical_dictionary().unwrap();
+        let edit_only = |d: &Dictionary, w: &str| {
+            let mut v = Vec::new();
+            d.suggester()
+                .with_ngram_suggestions(false)
+                .suggest(w, &mut v);
+            v
+        };
+        for typo in ["recieve", "teh", "adress", "occured", "seperate"] {
+            let fast = fast_suggest::suggest(base, med, typo).unwrap_or_default();
+            // The edit passes alone must already answer, and the fast path must
+            // return exactly that -- nothing from the SymSpell index. Asserting
+            // only "non-empty" passed even with the index consulted on every
+            // call (verified by mutation).
+            let mut expected = edit_only(base, typo);
+            fast_suggest::append_unique(&mut expected, edit_only(med, typo));
+            assert!(
+                !expected.is_empty(),
+                "english typo {typo:?} must get suggestions from the edit passes"
+            );
+            assert_eq!(
+                fast, expected,
+                "the SymSpell index must not contribute when the edit passes answered ({typo:?})"
+            );
+        }
+        // And specifically: `recieve` must resolve to `receive`, not to anything
+        // from the drug vocabulary.
+        let fast = fast_suggest::suggest(base, med, "recieve").unwrap_or_default();
+        assert!(
+            fast.iter().any(|s| s == "receive"),
+            "expected 'receive', got {fast:?}"
         );
     }
 
