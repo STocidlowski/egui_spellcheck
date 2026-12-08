@@ -56,9 +56,11 @@ is bumped for this crate's own fixes and features within that egui line.
   hyphenated headwords — the engine only ever sees `Cheyne` and `Stokes`, never
   `Cheyne-Stokes`), lowercase twins for capitalised headwords, digit-bearing
   headwords (914), and curly-apostrophe handling via `ICONV` so `Tourette's`
-  with U+2019 is recognised. 236 curated clinical abbreviations
-  (DKA/CBC/NPO/PRN/TID/HCV/NICU/G6P…) are now accepted, and all 14 known typo
-  strings that had leaked into the previous dictionary are rejected again.
+  with U+2019 is recognised. Of the 472 curated clinical abbreviations the
+  generator tracks in `MUST_HAVE_TERMS`, the real engine accepted 322 before
+  this regeneration and 470 after (DKA/CBC/NPO/PRN/TID/HCV/NICU/G6P among them;
+  only `CoA` and `cAMP` remain unmatched), and all 14 known typo strings that
+  had leaked into the previous dictionary are rejected again.
 - **`medical.aff` grew from 1,061 to 3,387 bytes** to declare the affix flags the
   regenerated `.dic` uses (`E G I M S U X`, where the old `.aff` declared only
   `M S`). The two files must be updated together; a new `.dic` against the old
