@@ -16,9 +16,18 @@ categories = ["text-processing", "text-editors", "gui"]
 # The bundled dictionary data under src/spell_check/dictionaries is licensed
 # separately from this crate's MPL-2.0 code; see THIRD_PARTY_NOTICES.md.
 # Keep the published .crate lean: ship only what's needed to build and use the
-# library. The Python dictionary generator, IDE config, CI config, build
-# artifacts, and any privately built (licensed) dictionaries stay in the git
-# repository but are excluded from the package.
+# library. The Python dictionary generator, IDE config, CI config and build
+# artifacts are excluded from the package but do stay in the git repository.
+#
+# `licensed/` is the exception, and the `exclude` list is NOT what protects us
+# there: privately built dictionaries are gitignored too, so they never enter
+# the repository at all. The real hazard is the working tree. A restrictively
+# licensed build (SNOMED CT + MedDRA -- `licensed/medical.dic`, 60,580 entries)
+# sits on disk here and is read by nothing (only
+# `src/spell_check/dictionaries/*.dic` is `include_str!`'d), yet anyone who
+# *copies the working tree* instead of cloning it redistributes that data.
+# Clone the repository; do not rsync/scp/copy a checkout to hand it to someone
+# else.
 exclude = [
     "target/",
     ".github/",
@@ -34,12 +43,37 @@ all-features = true
 
 
 [features]
-# Grammar checking via the `harper-core` crate. Enabled by default; opt out with
-# `--no-default-features` (the crate is heavy, so disabling it lightens builds
-# that don't need grammar checks).
-default = ["grammar"]
+# Grammar checking via the `harper-core` crate (the crate is heavy, so disabling
+# it lightens builds that don't need grammar checks), the bundled medical
+# terminology list, and the fast SymSpell suggestion index. Opt out of all three
+# with `default-features = false` and re-enable individually as needed.
+#
+# `medical-en` and `fast-suggest` are on by default as of this release. The
+# measured cost is small and the latency benefit is not: +292,896 bytes of
+# dictionary data and +111,256 bytes for the index in the binary (see README),
+# against a suggestion path that is ~172x slower without `fast-suggest`.
+default = ["grammar", "medical-en", "fast-suggest"]
 grammar = ["dep:harper-core"]
 medical-en = []
+
+# Replace spellbook's O(N) ngram suggestion fallback with a precomputed
+# SymSpell delete index over the medical vocabulary. Implies `medical-en`.
+#
+# Why this is now on by default: spellbook's ngram fallback is what makes
+# `suggest` slow -- ~764 ms per pass over the 48-word medical corpus, and up to
+# ~1.2 s for the base dictionary alone on long words. Moving that work off the UI
+# thread removed the visible freeze, but the menu still filled in far slower than
+# it needed to, and the dictionary regeneration made the fallback more expensive
+# still (~35% slower on short medical words). This feature brings that to ~4 ms,
+# about 172x, at ~14 MiB resident and a ~136 ms one-time index build that
+# `prewarm()` now absorbs. Top-8 recall is unchanged within noise (99.0% vs
+# 99.1% over 800 medical typos). See `benches/hybrid.rs`.
+#
+# `symspell_rs` is pure Rust with no `unsafe` and no native FFI, so it does not
+# by itself break a wasm build. It does pull `ahash` -> `getrandom`, which needs
+# the same `wasm_js` backend selection the `grammar` feature already needs; see
+# the README's WebAssembly section.
+fast-suggest = ["dep:symspell_rs", "medical-en"]
 
 
 # Optimize all profiles at opt-level 2. The spell/grammar check is heavily
@@ -59,6 +93,8 @@ serde = { version = "1.0.228", features = ["derive"] }
 egui = "0.36.2"
 log = "0.4.33"
 harper-core = { version = "2.5.0", optional = true }
+# Only linked when the `fast-suggest` feature is enabled; see the feature docs.
+symspell_rs = { version = "7.0.1", optional = true }
 
 [dev-dependencies]
 # `default-features = false` drops eframe's default Linux windowing backends, so
@@ -67,3 +103,37 @@ harper-core = { version = "2.5.0", optional = true }
 # which builds the `spellcheck_demo` example). Re-enable both Linux backends
 # explicitly; they are no-ops on Windows/macOS.
 eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+# Latency/memory baselines for the spell-check hot paths (see `benches/`).
+# Dev-dependency only: it never reaches a normal build of the library, and it
+# costs ~18 s of cold compile at `CARGO_BUILD_JOBS=4` (measured), which is small
+# next to harper-core.
+criterion = "0.8"
+# Also a dev-dependency (in addition to the optional real dependency above) so the
+# benches and measurement examples can compare the two suggestion strategies
+# without having to enable `fast-suggest`.
+symspell_rs = "7.0.1"
+
+# `harness = false` lets criterion own the test harness so it gets its own CLI
+# (--sample-size, --measurement-time, --filter). Declared explicitly rather than
+# inferred so the reason is recorded next to the target.
+[[bench]]
+name = "spellcheck"
+harness = false
+
+# Measures spellbook's ngram-fallback switch (`with_ngram_suggestions(false)`)
+# on both sides: latency *and* recall of the ground-truth word.
+[[bench]]
+name = "suggest_strategy"
+harness = false
+
+# Stage 3 head-to-head: spellbook+ngram vs spellbook-without-ngram vs symspell_rs,
+# on one corpus, reporting latency, recall, build cost and RSS together.
+[[bench]]
+name = "suggest_impls"
+harness = false
+
+# The actual Stage 3 design question: keep spellbook's edit pass and swap only its
+# O(N) ngram fallback for a SymSpell lookup.
+[[bench]]
+name = "hybrid"
+harness = false
