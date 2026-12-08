@@ -16,7 +16,10 @@ import argparse
 import logging
 import os
 import re
+import unicodedata
+from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from itertools import chain, islice
 from typing import Iterable, Iterator, Optional
 
@@ -63,20 +66,36 @@ ORGANISM_TUIS = {
     "T204",  # Eukaryote
 }
 
-# Output directory (project-local "dictionaries" folder).
-PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
-OUTPUT_DIR = os.path.join(PROJECT_ROOT, "dictionaries")
+# Directory of this generator module. NOT an output location - see OUTPUT_DIR.
+GENERATOR_DIR = os.path.dirname(os.path.abspath(__file__))
+# The crate root: <repo>/src/medical_dictionary_generator -> <repo>.
+CRATE_ROOT = os.path.dirname(os.path.dirname(GENERATOR_DIR))
+
+# Default output directory.
+#
+# This is deliberately *independent* of where the reference dictionary lives.
+# Both used to be derived from this one value, so `--output-dir /tmp/scratch`
+# silently moved the en_US reference to `<generator>/dictionaries/en_US.dic` -
+# a path that does not exist in this repository - and de-duplication became a
+# silent no-op (measured: 35,795 entries instead of 26,105, +37% bloat). Never
+# derive the reference location from this value.
+OUTPUT_DIR = os.path.join(GENERATOR_DIR, "dictionaries")
+
+# Where the shipped dictionaries actually live (the crate's own dictionary
+# folder). This is the real, checked-in location of en_US.dic / en_US.aff and is
+# therefore the correct default for the de-duplication reference.
+SHIPPED_DICTIONARY_DIR = os.path.join(CRATE_ROOT, "src", "spell_check", "dictionaries")
 
 # Reference dictionary used to drop words that the base English dictionary
 # already covers. The medical list is meant to *supplement* en_US, so any word
 # already present there is redundant noise in medical.dic.
-EN_US_DIC = os.path.join(OUTPUT_DIR, "en_US.dic")
+EN_US_DIC = os.path.join(SHIPPED_DICTIONARY_DIR, "en_US.dic")
 
 # Companion affix file for the reference dictionary. When available, its PFX/SFX
 # rules are expanded against en_US.dic so that *derived* forms (e.g.
 # "unwillingness" from "willing/UPY", "unwinding" from "wind/UASG") are also
 # treated as already covered and removed from medical.dic.
-EN_US_AFF = os.path.join(OUTPUT_DIR, "en_US.aff")
+EN_US_AFF = os.path.join(SHIPPED_DICTIONARY_DIR, "en_US.aff")
 
 # Pluralisation suffix flag (must match the SFX rule defined in medical.aff).
 PLURAL_FLAG = "S"
@@ -86,27 +105,73 @@ PLURAL_FLAG = "S"
 # possessive consistently.
 GENITIVE_FLAG = "M"
 
-# Affix file content. Keeps a single, simple pluralisation suffix so that the
-# generated word list stays small while still accepting regular plural forms.
+# Irregular (Latin/Greek) plural flags. Each must match an SFX class in
+# :data:`AFF_CONTENT` and an entry of :data:`LATIN_PLURAL_CLASSES`.
+LATIN_FLAG = "I"        # alveolus -> alveoli
+GREEK_A_FLAG = "E"      # areola   -> areolae
+NEUTER_FLAG = "U"       # acetabulum -> acetabula ; acrochordon -> acrochorda
+GREEK_SIS_FLAG = "G"    # dermatosis -> dermatoses
+X_FLAG = "X"            # pneumothorax -> pneumothoraces ; hallux -> halluces
+
+# Affix file content. Kept deliberately small: every rule here can turn a
+# non-word into an "accepted" word, so rules are only added when the generator
+# can *prove* the derived form is real (see `collapse_attested_pairs`).
+#
+# IMPORTANT: the flag letters and rule lines below must stay in sync with the
+# *_FLAG constants and with the collapse passes in `generate()`. A rule that is
+# defined here but never applied at generation time is pure false-accept risk
+# with no size benefit.
 AFF_CONTENT = """SET UTF-8
 TRY esianrtolcdugmphbyfvkwz
 
-# Split words at hyphens and check each part independently (this is Hunspell's
-# default behaviour, made explicit here). It lets repetitive hyphenated
-# compounds such as "cytokine-induced" be accepted from their parts
-# ("cytokine" + "induced") without storing every combination, mirroring how the
-# base en_US dictionary handles hyphenation.
+# Normalise input before checking. Two independent reasons:
+#
+# 1. The typographic apostrophe. Dictation software (and every word processor)
+#    emits U+2019, so without this "Tourette\u2019s" is rejected while
+#    "Tourette's" is accepted. Mirrors `ICONV 1` / `ICONV \u2019 '` in en_US.aff.
+# 2. Diacritics. medical.dic and en_US.dic are both pure ASCII, so every
+#    accented eponym UMLS contains (Charcot, Sjogren, Kienbock, Meniere,
+#    Brown-Sequard, ...) would otherwise be flagged when dictated with its
+#    accents. The generator folds the *dictionary* side (fold_diacritics) and
+#    these rules fold the *user input* side, so both spellings meet in ASCII.
+#    The set is derived from the 2026AA FREE corpus, not guessed. spellbook
+#    short-circuits ICONV for pure-ASCII input, so unaccented words pay nothing.
+ICONV 10
+ICONV \u2019 '
+ICONV \u00e9 e
+ICONV \u00f6 o
+ICONV \u00f4 o
+ICONV \u00e8 e
+ICONV \u00fc u
+ICONV \u00e4 a
+ICONV \u00e0 a
+ICONV \u00eb e
+ICONV \u00e7 c
+
+# Split words at hyphens and check each part independently (Hunspell's default,
+# made explicit). spellbook honours this, but ONLY for a whole hyphenated input
+# and only within this one dictionary. The egui widget's tokenizer already splits
+# on '-', so in the app this block is effectively inert: hyphenated terms are
+# covered because the generator emits every hyphen sub-part as its own entry.
+# Do not set BREAK 0 - collapse_hyphenated_words still assumes it.
 BREAK 3
 BREAK -
 BREAK ^-
 BREAK -$
 
+# Digits are part of a word, so "HbA1c" is one token rather than "HbA" + "1c".
+# Mirrors en_US.aff. INERT in spellbook 0.4.2 (no WORDCHARS parser); kept for
+# real Hunspell. Digit tokens reach check() because the Rust tokenizer
+# (src/spell_check.rs word_spans) keeps digits inside words; see
+# NOTES-alphanumeric-tokens.md.
+WORDCHARS 0123456789
+
 # Minimal affix rules for the supplemental medical word list. A simple
 # pluralisation suffix (flag S) is provided so e.g. "statins"/"troponins" are
 # accepted, plus a genitive suffix (flag M) for the possessive "'s" form (e.g.
 # "Tourette's", "Towne's"); the full English affix machinery lives in en_US.aff.
-# Keep this file intentionally small. The S and M rule lines are intentionally
-# identical to en_US.aff so the two dictionaries inflect consistently.
+# The S and M rule lines are intentionally identical to en_US.aff so the two
+# dictionaries inflect consistently.
 SFX S Y 4
 SFX S   y     ies        [^aeiou]y
 SFX S   0     s          [aeiou]y
@@ -115,11 +180,157 @@ SFX S   0     s          [^sxzhy]
 
 SFX M Y 1
 SFX M   0     's          .
+
+# Latin/Greek plurals. These are applied at generation time ONLY to pairs that
+# UMLS actually contains (see `collapse_attested_pairs`), so a head word gains
+# the flag only when the irregular plural is attested in the source data - the
+# rules cannot invent a plural that no clinician wrote. Flags:
+#   I  alveolus -> alveoli        E  areola -> areolae
+#   U  acetabulum -> acetabula, acrochordon -> acrochorda
+#   G  dermatosis -> dermatoses   (-sis -> -ses: Greek nouns of the -sis class)
+#   X  pneumothorax -> pneumothoraces, hallux -> halluces
+# Rule order matters within a class: Hunspell applies the first matching rule,
+# so the longer stem of flag X (nx) must precede the shorter one (x).
+SFX I Y 1
+SFX I   us    i           .
+
+SFX E Y 1
+SFX E   a     ae          .
+
+SFX U Y 2
+SFX U   um    a           .
+SFX U   on    a           .
+
+SFX G Y 1
+SFX G   sis   ses         .
+
+SFX X Y 2
+SFX X   nx    nges        .
+SFX X   x     ces         .
 """
+
+# Irregular plural classes applied at generation time, as ``flag -> [(strip,
+# add), ...]``. Must match :data:`AFF_CONTENT` exactly; a test asserts this.
+LATIN_PLURAL_CLASSES: dict[str, list[tuple[str, str]]] = {
+    LATIN_FLAG: [("us", "i")],
+    GREEK_A_FLAG: [("a", "ae")],
+    NEUTER_FLAG: [("um", "a"), ("on", "a")],
+    GREEK_SIS_FLAG: [("sis", "ses")],
+    X_FLAG: [("nx", "nges"), ("x", "ces")],
+}
 
 # A "word" we are willing to add to the dictionary: a run of letters that may
 # contain internal hyphens or apostrophes (e.g. "well-being", "Crohn's").
 WORD_RE = re.compile(r"^[A-Za-z]+(?:[-'][A-Za-z]+)*$")
+
+# An alphanumeric "word": like WORD_RE but each component may also contain
+# digits (e.g. "HbA1c", "G6PD", "IL-6", "SARS-CoV-2", "CD4-positive").
+ALNUM_WORD_RE = re.compile(r"^[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*$")
+
+# --- Alphanumeric token policy (see NOTES-alphanumeric-tokens.md) -----------
+# `extract_words` used to strip every digit, so the shipped medical.dic contained
+# ZERO digits and real dictated tokens such as HbA1c, G6PD, IL-6, CD4, B12,
+# SARS-CoV-2 and COVID-19 were flagged as misspellings. Emitting every
+# digit-bearing token found in the three free sources is not viable though: a
+# 2026AA scan found 2,970 distinct ones, and the overwhelming majority are not
+# words a clinician dictates. Measured breakdown (distinct tokens):
+#
+#   1,079  start with a digit      - RxNorm strength/pack fragments ("25MG",
+#                                    "24HR", "12y", "2-Week", "1-methyl" IUPAC
+#                                    fragments, "1st"/"2nd" ordinals)
+#     494  start lower-case        - chemical-suffix fragments ("ceteareth-20",
+#                                    "oligopeptide-74", "type1", "beta-1a")
+#     403  ranges                  - vertebral/dermatome spans ("T11-T12",
+#                                    "C12-C14", "M60-M63")
+#     338  contain a bare numeric part - RxNorm brand strengths
+#                                    ("Kenalog-40", "Stalevo-100", "PEG-400")
+#     139  ICD-10-CM codes         - "I70", "QA0", "J40-J4A", "O157"
+#      86  PEG/PPG excipient polymers
+#      16  longer than 20 chars
+#
+# So the policy is a small, explicit deny-list of those families. Everything else
+# is emitted, which keeps the genuinely dictated tokens (CD4, CD8, HbA1c, G6PD,
+# IL-6, IL-2 ... IL-18, IgG1-4, B1...B12, D1...D5, T1...T9, SARS-CoV-2,
+# COVID-19, HTLV-1, PCV13, FEV1, CO2, NaHCO3, ZnSO4, anti-CCP-style
+# "Anti-GD1a" antibodies, gene symbols such as MLH1/MSH2/KMT2D) while dropping
+# the code/strength/polymer noise. Net effect on the 2026AA FREE build: ~+450
+# entries, all of them real.
+ICD10_CODE_RE = re.compile(r"^[A-TV-Z][0-9]{2,3}(?:\.[0-9]{1,3})?$")
+"""An ICD-10-CM diagnosis code: letter, two or three digits, optional dot +
+up to 3 digits ("I70", "J63.4", "O157"; "O00-O9A" is handled by the range
+rule). The three-digit tail only matches six extra tokens in the 2026AA FREE
+corpus (B420, F275, I123, I125, I131, O157), all of them codes, and it is
+provenance-gated so no real term is affected."""
+
+RANGE_TOKEN_RE = re.compile(r"^[A-Za-z]?[0-9]+-[A-Za-z]?[0-9]+$")
+"""A numeric range: vertebral/dermatome/ICD spans ("T11-T12", "C12-C14",
+"1st-2nd", "12-15")."""
+
+BRAND_STRENGTH_RE = re.compile(r"^[A-Z][a-z]+-[0-9]{2,}$")
+"""An RxNorm brand strength ("Kenalog-40", "Stalevo-100", "Lidocaine-50").
+
+Deliberately narrow so that real clinical tokens survive: it needs a
+Capitalised-lowercase-tail word, so all-caps "COVID-19" and "PEG-400" are not
+matched, and it needs two or more digits, so "IL-6" and "SARS-CoV-2" survive.
+Rejecting these costs nothing in recall because ``medical.aff`` declares
+``BREAK -``, so Hunspell checks "Kenalog" and "40" separately anyway, and the
+alphabetic part is emitted on its own by :func:`add_hyphen_sub_parts`.
+"""
+
+ORDINAL_RE = re.compile(r"^[0-9]+(?:st|nd|rd|th)$", re.IGNORECASE)
+"""An ordinal ("1st", "24th") - prose, not a term."""
+
+EXCIPIENT_POLYMER_RE = re.compile(
+    r"^(?:PEG|PPG|PEG-PPG|bis-PEG|di-PEG|bis-PPG)(?:-[0-9A-Za-z]+)*$"
+)
+"""Macrogol/macrogol-copolymer excipient names ("PEG-400", "PPG-26",
+"PEG-PPG-18-18"). Cosmetic/vehicle nomenclature, never dictated."""
+
+CHEMICAL_LOCANT_MIN_LEN = 6
+"""Shortest lower-case remainder rescued by :func:`extract_words`' locant
+fallback. Six characters excludes the upper-case unit fragments ("MG", "HR",
+"UG") that a digit-split used to leak, while keeping every real substituent name
+("methyl", "naphthylamine", "diphosphoglycerate")."""
+
+MAX_TOKEN_LEN = 20
+"""Longest alphanumeric token accepted. Deliberately generous: real clinical
+words are far longer ("esophagogastroduodenoscopy" is 26) - this only trims
+systematic chemical strings like "PEG-PPG-18-18-dimethicone"."""
+
+
+def is_valid_alnum_token(token: str, *, from_icd10cm: bool = False) -> bool:
+    """Whether a digit-bearing token is a real term rather than code noise.
+
+    Returns ``False`` for the families enumerated next to the regexes above.
+    See NOTES-alphanumeric-tokens.md for the measured counts and the tokenizer
+    requirement on the Rust side.
+
+    ``from_icd10cm`` enables the ICD-10 *shape* rule. It is deliberately
+    provenance-aware rather than purely shape-based: the pattern
+    ``[A-TV-Z][0-9]{2}`` is also the shape of real terms that come from other
+    vocabularies - B12 and B6 (vitamins, RxNorm), C18 and C19 (complement
+    components and cytokeratin genes, RxNorm/HGNC), T11 and T12 (thyroid
+    receptors), Q10 (congenital hypothyroidism screening) - and rejecting those
+    cost 139 real entries to remove 139 codes. The rule therefore only fires for
+    rows whose SAB is ICD10CM, where the shape really is a diagnosis code.
+    """
+    if not token[0].isalpha():
+        return False                      # "25MG", "12y", "1-methyl"
+    if not token[0].isupper():
+        return False                      # "ceteareth-20", "type1", "beta-1a"
+    if len(token) > MAX_TOKEN_LEN:
+        return False
+    if from_icd10cm and ICD10_CODE_RE.match(token):
+        return False
+    if RANGE_TOKEN_RE.match(token):
+        return False
+    if BRAND_STRENGTH_RE.match(token):
+        return False
+    if ORDINAL_RE.match(token):
+        return False
+    if EXCIPIENT_POLYMER_RE.match(token):
+        return False
+    return True
 
 # Amino acid / nucleotide sequence tokens: two or more single letters joined by
 # hyphens, e.g. "A-T", "A-T-G-G", "a-t-a-t-t-t-g-g-c-g-a-t-g-g-c-t-t-c". These
@@ -323,8 +534,22 @@ EXCLUDED_TTY = {
 #                    RXNORM  - normalised clinical drug/ingredient/brand names
 #                              (NLM; also available as a standalone, fully free
 #                              RxNorm release, see --rxnorm-location).
-#                    ICD10CM - billable diagnosis names (US CDC/NCHS, public
-#                              domain in the United States).
+#                    ICD10CM - billable diagnosis names (US CDC/NCHS). NOTE:
+#                              the *UMLS* copy of ICD10CM is NOT freely
+#                              redistributable - it is UMLS licence category 4
+#                              (US) / 3 (non-US), because NLM's distribution
+#                              agreement with CDC/NCHS covers use within UMLS
+#                              rather than downstream republication. The
+#                              acquisition path is what makes it shippable: the
+#                              code list should be taken from the free CDC/NCHS
+#                              download (https://www.cdc.gov/nchs/icd/icd10cm.htm)
+#                              instead of MRCONSO.RRF. --icd10cm-source is
+#                              declared but NOT implemented and is rejected when
+#                              passed, so nobody mistakes its presence for a
+#                              solved licensing question.
+#                              Do NOT simply drop ICD10CM from FREE_SAB: 2,790
+#                              shipped entries (10.9%) come from no other
+#                              source.
 #                    HPO     - Human Phenotype Ontology clinical phenotype
 #                              descriptions (permissive HPO license, attribution
 #                              required).
@@ -406,6 +631,95 @@ MUST_HAVE_TERMS = {
     # General exam / status
     "afebrile", "febrile", "edema", "erythema", "jaundice", "pallor",
     "cyanosis", "malaise", "lethargy", "tachycardic", "hypertensive",
+
+    # --- Clinical abbreviations / shorthand ---------------------------------
+    # The single largest false-reject gap in the dictionary. A precision audit
+    # measured 37 of 49 routine abbreviations absent from medical.dic and 20 of
+    # 49 rejected by medical UNION en_US: the dictionary shipped `BAU` and
+    # `jealosy` while rejecting `DKA`. For a dictation spellchecker a false
+    # reject on `DKA` is at least as safety-relevant as a false accept of `BAU`.
+    #
+    # Every entry below was verified ABSENT from both the 2026AA FREE build and
+    # the affix-expanded en_US reference before being added (a test re-checks
+    # that they are all valid single tokens). They are absent for a structural
+    # reason: RXNORM / ICD10CM / HPO simply do not carry order-set and lab-panel
+    # shorthand, and the TTY filter drops the abbreviation term types from the
+    # sources that do. Casing follows clinical convention; spellbook accepts the
+    # all-caps form of any entry (a title-case entry also matches its ALL-CAPS
+    # form), so `HbA1c` also accepts `HBA1C`.
+    # Labs / panels
+    "ABG", "VBG", "BMP", "CMP", "CBC", "BUN", "Cr", "FBC", "TFTs", "UA",
+    "INR", "PTT", "aPTT", "RDW", "PLT", "RET", "HGB", "WBC", "HCT",
+    "MCV", "MCH", "MCHC", "ESR", "CRP", "PCT", "BNP", "NTproBNP", "TEG",
+    "ROTEM", "CO2", "PO4", "GFR", "eGFR", "A1c", "HbA1", "HbA1c", "OGTT",
+    "FPG", "PPG", "CA125", "CA199", "AFP", "CEA", "PSA", "fPSA", "hCG",
+    "TSH", "T3", "T4", "FT4", "ACTH", "AMH", "FSH", "LH", "PRL", "C3",
+    "C4", "CH50", "IgA", "IgG", "IgM", "IgE", "WNL",
+    # Organisms / serology
+    "HCV", "HBV", "HDV", "HEV", "HIV", "HTLV", "CMV", "EBV", "HSV", "VZV",
+    "RSV", "HPV", "MRSA", "VRE", "ESBL", "TB", "SARS", "MERS", "AIDS",
+    "STI", "STD", "UTI", "PID",
+    # Cardiac / pulmonary
+    "CVA", "TIA", "CAD", "CHF", "MI", "AMI", "NSTEMI", "STEMI", "AFib",
+    "SVT", "VT", "VF", "NSR", "COPD", "OSA", "CKD", "AKI", "ARF", "ESRD",
+    "DKA", "HHS", "SIADH", "ARDS", "SIRS", "MSOF", "DVT", "PE",
+    # Imaging / procedures
+    "CXR", "KUB", "MRI", "MRA", "MRCP", "ERCP", "EUS", "POCUS", "TTE",
+    "TEE", "ECHO", "ECG", "EKG", "EEG", "EMG", "EP", "ETT", "NGT", "PEG",
+    "GJ", "RT", "LMA", "TJR", "THR", "TKR", "IFU",
+    # Care settings / units (RxNorm has no concept for most of these; they are
+    # order-set and note shorthand only).
+    "ICU", "MICU", "SICU", "CCU", "NICU", "PICU", "ED", "OR", "PACU", "LTCF",
+    "SNF", "ALF", "Hospice", "Homehealth", "Observation",
+    # Orders / route / frequency shorthand
+    "NPO", "PRN", "BID", "TID", "QID", "QD", "QOD", "HS", "AC", "PC",
+    "PO", "IV", "IM", "SC", "SQ", "SL", "PR", "NG", "OG", "FTU", "DNR",
+    "DNI", "STAT",
+    # Exam / note shorthand
+    "BP", "HR", "RR", "SpO2", "BMI", "BSA", "EBL", "HPI", "PMH", "PSH",
+    "FHx", "SocHx", "ROS", "PND", "POC", "OA", "IBS", "IBD", "GERD",
+    "PUD", "Crohn", "UC", "BPH", "CSA", "SLE", "RA", "SBO", "LBO",
+    "HTN", "SMA", "MDS", "MPN", "CLL", "CML", "AML", "ALL",
+    # Molecular / biochemical
+    "DNA", "RNA", "mRNA", "tRNA", "rRNA", "cDNA", "gDNA", "siRNA",
+    "miRNA", "snRNA", "hnRNA", "preRNA", "ATP", "ADP", "AMP", "GTP",
+    "GDP", "GMP", "cAMP", "cGMP", "NAD", "NADP", "NADH", "NADPH", "FAD",
+    "FADH", "CoA", "UDP", "UTP", "CTP", "dATP", "dCTP", "dGTP", "dTTP",
+    "G6P", "G3P", "PRPP", "THF", "SAH", "SAM", "G6PD", "PK", "HDL",
+    "LDL", "VLDL", "IDL", "TNF", "IL-6", "CD4", "CD20", "VEGF", "BRCA1",
+    "CYP3A4", "vitD", "HLA", "ABO", "Rh",
+    # Drug classes
+    "SSRI", "SNRI", "TCA", "MAOI", "NSAID", "PPI", "CCB", "ACE", "ARB",
+
+    # --- Delisted brands that are still dictated ----------------------------
+    # RxNorm marks a brand SUPPRESS=O when the product is discontinued, and the
+    # generator drops suppressed rows - so a 2026AA regen silently loses these
+    # names even though clinicians dictate them daily (Zofran, Mefoxin,
+    # Talwin, Sulfazine, Ofirmev, Evusheld, ...). Computed by diffing the
+    # shipped dictionary against a fresh 2026AA build and keeping every dropped
+    # entry that is a human clinical brand name. Deliberately EXCLUDED:
+    # veterinary (Vetrishield, Tera), consumer/product-text fragments (Yums,
+    # Hydrin, QSR, Familycare, FLUBOK, HZV, Generess, Caricia, Casporyn) and
+    # non-brand chemical fragments (ammoniume, fenortho, myelogram,
+    # propofol-Lipuro).
+        "A-Hydrocort", "A-MethaPred", "Adlyxin", "Alfenta",
+    "Angidol", "Apeaz", "Axid", "Banalg",
+    "Belprofen", "Benzaclin", "Berri-Freez", "Betagen",
+    "Butatron", "Capastat", "Carprodyl", "ChronoMate",
+    "Clindamed", "Cyclafem", "Dent-O-Kain", "Dermakleen",
+    "Desogen", "Docefrez", "Duzallo", "Ecpirin",
+    "Enuclene", "Evusheld", "Firstflush", "Flura-Loz",
+    "Folbalin", "Fucidin", "Gingicaine", "Gonak",
+    "Intron", "Ivercare", "Jakemans", "Kineticream",
+    "Lartruvo", "Liceout", "Lypqozet", "Mefoxin",
+    "Metaxal", "Myorx", "Niravi", "NuLytely",
+    "Ofirmev", "PainZone", "Pegintron", "Pharmasal",
+    "Pharmaseb", "Primor", "Probuphine", "Retre-Gel",
+    "Risvan", "Seizalam", "Sochlor", "Sprayzoin",
+    "Sulfazine", "Sylatron", "Synercid", "Talwin",
+    "Tanzeum", "Toxi-Sorb", "Ukoniq", "Vaniqa",
+    "Vesanoid", "Xeglyze", "Xylamed", "Zaldyon",
+    "Zofran",
 }
 
 
@@ -420,10 +734,53 @@ def _to_optional(value: str) -> Optional[str]:
     return value if value != "" else None
 
 
+# Rows dropped by :func:`parse_line`, keyed ``"<FIELD>=<value>"`` (e.g.
+# ``"LAT=SLK"``) or ``"other"`` for non-enum malformations. Module-level so the
+# streaming parser stays allocation-free; reported by
+# :func:`log_parse_drop_counts`. Reset per run by :func:`generate`.
+DROP_COUNTS: Counter[str] = Counter()
+
+
+def _parse_enum(enum_cls, field_name: str, value: str):
+    """Convert ``value`` to ``enum_cls``, counting (and returning ``None`` for)
+    values the enum does not know.
+
+    Without the counter, an enum that lags behind the UMLS release drops rows in
+    total silence: `enums.py` was missing ``SLK``/``SLV``, and 239,988 MRCONSO
+    rows disappeared into a bare ``except ValueError: return None``.
+    """
+    try:
+        return enum_cls(value)
+    except ValueError:
+        DROP_COUNTS[f"{field_name}={value}"] += 1
+        return None
+
+
+def log_parse_drop_counts() -> Counter[str]:
+    """Log (once) every field/value dropped by :func:`parse_line`.
+
+    Returns the counter so callers/tests can inspect it. A non-empty counter
+    means the UMLS release contains values our enums do not model: the fix is
+    normally to add the value to `enums.py`, not to ignore the row.
+    """
+    if DROP_COUNTS:
+        worst = ", ".join(f"{k}: {v}" for k, v in DROP_COUNTS.most_common(12))
+        logger.warning(
+            "Dropped %d MRCONSO row(s) with unparseable field values (%d kinds). "
+            "If these are legitimate UMLS values, add them to enums.py: %s",
+            sum(DROP_COUNTS.values()),
+            len(DROP_COUNTS),
+            worst,
+        )
+    return DROP_COUNTS
+
+
 def parse_line(line: str) -> Optional[MetathesaurusConcept]:
     """Parse a single MRCONSO.RRF line into a :class:`MetathesaurusConcept`.
 
-    Returns `None` for blank lines or malformed records.
+    Returns `None` for blank lines or malformed records. Unknown enum values are
+    counted in :data:`DROP_COUNTS` (see :func:`_parse_enum`) instead of being
+    dropped silently.
     """
     line = line.rstrip("\n").rstrip("\r")
     if not line:
@@ -433,13 +790,30 @@ def parse_line(line: str) -> Optional[MetathesaurusConcept]:
     # empty element after split().
     if len(fields) < _NUM_FIELDS:
         return None
+    lat = _parse_enum(UMLSLanguageOfTerm, "LAT", fields[1])
+    if lat is None:
+        return None
+    ts = _parse_enum(UMLSTermStatus, "TS", fields[2])
+    if ts is None:
+        return None
+    stt = None
+    if fields[4]:
+        stt = _parse_enum(UMLSStringType, "STT", fields[4])
+        if stt is None:
+            return None
+    tty = _parse_enum(UMLSTermAbbreviation, "TTY", fields[12])
+    if tty is None:
+        return None
+    suppress = _parse_enum(UMLSSuppresssFlag, "SUPPRESS", fields[16])
+    if suppress is None:
+        return None
     try:
         return MetathesaurusConcept(
             CUI=fields[0],
-            LAT=UMLSLanguageOfTerm(fields[1]),
-            TS=UMLSTermStatus(fields[2]),
+            LAT=lat,
+            TS=ts,
             LUI=fields[3],
-            STT=UMLSStringType(fields[4]) if fields[4] else None,
+            STT=stt,
             SUI=fields[5],
             ISPREF=fields[6] == "Y",
             AUI=fields[7],
@@ -447,16 +821,16 @@ def parse_line(line: str) -> Optional[MetathesaurusConcept]:
             SCUI=_to_optional(fields[9]),
             SDUI=_to_optional(fields[10]),
             SAB=fields[11],
-            TTY=UMLSTermAbbreviation(fields[12]),
+            TTY=tty,
             CODE=fields[13],
             STR=fields[14],
             SRL=int(fields[15]) if fields[15] else 0,
-            SUPPRESS=UMLSSuppresssFlag(fields[16]),
+            SUPPRESS=suppress,
             CVF=int(fields[17]) if fields[17] else None,
         )
     except ValueError:
-        # Unknown enum value / non-numeric field - skip the record rather than
-        # aborting the whole parse over a single bad row.
+        # Non-numeric SRL/CVF - a genuinely malformed row, not an enum gap.
+        DROP_COUNTS["other"] += 1
         return None
 
 
@@ -505,30 +879,155 @@ def is_relevant(
     return True
 
 
-def extract_words(text: str) -> Iterator[str]:
+def fold_diacritics(token: str) -> str:
+    """Fold accented characters to ASCII (``Sjögren`` -> ``Sjogren``).
+
+    ``medical.dic`` ships pure ASCII and ``en_US.dic`` does too, so every
+    diacritic-bearing eponym UMLS contains (``Charcôt``, ``Sézary``,
+    ``Kienböck``, ``Brown-Séquard``, ... - 43 distinct tokens in 2026AA FREE)
+    was previously dropped by :data:`WORD_RE` and flagged in the UI. Folding on
+    the *dictionary* side plus the ``ICONV`` rules in :data:`AFF_CONTENT` (which
+    fold the user's accented input the same way) makes both ``Sjogren`` and
+    ``Sjögren`` resolve to the same entry.
+    """
+    if token.isascii():
+        return token
+    decomposed = unicodedata.normalize("NFKD", token)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+# Characters folded by :func:`fold_diacritics` that also need a matching ICONV
+# rule so accented *input* folds the same way. Derived from the 2026AA FREE
+# corpus (see the probe in the round notes) rather than guessed: e/o/o/e/u/a/a/e/c.
+ICONV_FOLDS: tuple[tuple[str, str], ...] = (
+    ("\u00e9", "e"),  # e-acute      Charcot, Sezary
+    ("\u00f6", "o"),  # o-umlaut     Sjogren, Kienbock
+    ("\u00f4", "o"),  # o-circumflex Charcot
+    ("\u00e8", "e"),  # e-grave      Meniere, Dejerine
+    ("\u00fc", "u"),  # u-umlaut     Gerstmann-Straussler
+    ("\u00e4", "a"),  # a-umlaut     Straussler
+    ("\u00e0", "a"),  # a-grave      Folie a deux
+    ("\u00eb", "e"),  # e-umlaut     Pelger-Huet
+    ("\u00e7", "c"),  # c-cedilla    Behcet
+)
+
+
+def extract_words(
+    text: str, allow_digits: bool = True, *, from_icd10cm: bool = False
+) -> Iterator[str]:
     """Split a concept string into individual dictionary words.
 
     Splits on whitespace and on punctuation that is not part of a word (commas,
     parentheses, slashes, etc.), then yields tokens that look like real words.
+
+    Two non-obvious behaviours, both measured (see the round notes):
+
+    * **Accented characters are folded to ASCII** (see :func:`fold_diacritics`).
+      Hyphen sub-parts are NOT emitted here; that is a separate post-pass,
+      :func:`add_hyphen_sub_parts`, so this function keeps whole-token semantics.
+    * **Accented characters are folded to ASCII** (see :func:`fold_diacritics`).
+
+    With ``allow_digits`` (the default) a token may contain digits - "HbA1c",
+    "G6PD", "IL-6", "SARS-CoV-2" - subject to :func:`is_valid_alnum_token`,
+    which rejects ICD-10 codes, vertebral ranges, RxNorm strengths and
+    excipient polymer names. Pass ``False`` for the pre-2026 behaviour (digits
+    act as word separators, so "HbA1c" yields "HbA" and "c").
     """
-    # Replace anything that is not a letter, hyphen or apostrophe with a space,
-    # then split. This drops digits, parentheses, commas, dosage units, etc.
-    for token in re.split(r"[^A-Za-z'\-]+", text):
-        token = token.strip("-'")
-        if len(token) < 2:
+    # Fold FIRST, then split: the splitter treats any non-ASCII letter as a
+    # separator, so folding per-token would turn "Sjogren" into "Sj" + "gren".
+    text = fold_diacritics(text)
+    splitter = r"[^A-Za-z0-9'\-]+" if allow_digits else r"[^A-Za-z'\-]+"
+    for raw_token in re.split(splitter, text):
+        raw_token = raw_token.strip("-'")
+        if len(raw_token) < 2:
             continue
-        if SEQUENCE_RE.match(token):
+        if SEQUENCE_RE.match(raw_token):
             # Amino acid / nucleotide sequence (e.g. "A-T-G-G"); not a word.
             continue
-        if is_amino_acid_sequence(token):
+        if is_amino_acid_sequence(raw_token):
             # Peptide sequence (e.g. "Val-Leu-Asn-Tyr"); not a word.
             continue
-        if is_peptide_name(token):
+        if is_peptide_name(raw_token):
             # Spelled-out peptide / acyl name (e.g. "glutamyl-leucyl-..."); not
             # a word.
             continue
+        token = raw_token
         if WORD_RE.match(token):
             yield token
+            continue
+        if not allow_digits:
+            continue
+        if ALNUM_WORD_RE.match(token) and is_valid_alnum_token(
+            token, from_icd10cm=from_icd10cm
+        ):
+            yield token
+            continue
+        # FALLBACK for locant-prefixed chemical names. With digits treated as
+        # word characters, "2-methylbutyryl-CoA" or "2,3-diphosphoglycerate"
+        # arrives as ONE token and the alphanumeric policy rejects it (leading
+        # digit). Before digits were word characters those strings split on the
+        # digit and yielded "methylbutyryl" / "diphosphoglycerate" - real words
+        # that must not be lost. Measured: without this fallback 393 in-sample
+        # tokens that the shipped dictionary accepted became newly flagged
+        # (methylglutaconic, naphthylamine, diphosphoglycerate, ...).
+        #
+        # Deliberately narrow: only a *lower-case-initial* remainder of at least
+        # CHEMICAL_LOCANT_MIN_LEN characters is rescued. That is the shape of a
+        # chemical substituent name, and it excludes the noise the same shape
+        # would otherwise resurrect - "25MG" -> "MG" and "24HR" -> "HR" are
+        # upper-case and short, so they stay rejected.
+        if token[0].isdigit():
+            remainder = token.lstrip("0123456789").strip("-'")
+            if (
+                len(remainder) >= CHEMICAL_LOCANT_MIN_LEN
+                and remainder[0].islower()
+                and WORD_RE.match(remainder)
+                and not is_amino_acid_sequence(remainder)
+                and not is_peptide_name(remainder)
+            ):
+                yield remainder
+
+
+def add_hyphen_sub_parts(
+    words: Iterable[str], *, from_icd10cm: bool = False
+) -> set[str]:
+    """Also emit every hyphen-separated part of a word as its own entry.
+
+    WHY. The Rust tokenizer (``spell_check.rs::word_spans``) treats ``-`` as a
+    *separator*, so ``check()`` is never called with a hyphenated token and a
+    hyphenated head word is unreachable from prose: the shipped dictionary had
+    ``Cheyne-Stokes`` but not ``Cheyne``, so "Cheyne-Stokes" was flagged anyway
+    and ``medical.aff``'s ``BREAK -`` block was dead code. 1,274 shipped entries
+    were unreachable this way, and 1,475 of their 2,463 sub-parts were absent as
+    standalone entries. Emitting the parts removes ~73% of in-sample false flags
+    - by far the largest single win available in the generator.
+
+    Deliberately **unfiltered**. A "part must appear in >= 2 head words" filter
+    was measured and is harmful: 91% of the candidate parts occur in exactly one
+    head word, so the filter cut the benefit from 73.4% to 12.2%. The precision
+    cost is a few hundred odd-looking fragments (``atlanto``, ``depo``, RxNorm
+    biosimilar suffixes such as ``aacf``) that no clinician types as free text,
+    traded against fixing the majority of real false flags.
+
+    Parts are validated with the same token rules as whole words, and are added
+    BEFORE the en_US de-duplication pass so ordinary English parts
+    (``syndrome``, ``based``) are removed again by the normal pipeline.
+    """
+    out: set[str] = set()
+    for word in words:
+        out.add(word)
+        if "-" not in word:
+            continue
+        for part in word.split("-"):
+            part = fold_diacritics(part.strip("-'"))
+            if len(part) < 2:
+                continue
+            if WORD_RE.match(part) or (
+                ALNUM_WORD_RE.match(part)
+                and is_valid_alnum_token(part, from_icd10cm=from_icd10cm)
+            ):
+                out.add(part)
+    return out
 
 
 def load_excluded_cuis(
@@ -572,9 +1071,73 @@ def build_word_set(
             continue
         if not is_relevant(concept, included_sab=included_sab):
             continue
-        for word in extract_words(concept.STR):
+        # ``from_icd10cm`` lets the ICD-10 *shape* rule fire only on rows that
+        # actually are ICD-10 codes, so B12/C18/T11 (real terms that merely look
+        # like codes) survive from their HPO/RxNorm rows.
+        for word in extract_words(
+            concept.STR, from_icd10cm=concept.SAB == "ICD10CM"
+        ):
             words.add(word)
     return words
+
+
+class ReferenceDictionaryError(FileNotFoundError):
+    """The de-duplication reference dictionary could not be found.
+
+    Raised by :func:`resolve_reference_dictionary` unless the caller explicitly
+    opts out with ``allow_missing_reference=True`` (CLI: ``--allow-missing-reference``).
+    A missing reference used to be a single WARNING line buried in a 160-second
+    run's log, and the output silently grew by ~37% - which is worse than
+    failing, because the bloated dictionary still looked plausible.
+    """
+
+
+def resolve_reference_dictionary(
+    exclude_dic: Optional[str] = EN_US_DIC,
+    exclude_aff: Optional[str] = EN_US_AFF,
+    allow_missing_reference: bool = False,
+) -> tuple[Optional[str], Optional[str]]:
+    """Validate the de-duplication reference paths and return them.
+
+    Returns the ``(dic, aff)`` pair to use, or ``(None, None)`` when de-dup was
+    explicitly disabled by passing an empty ``exclude_dic``.
+
+    Raises :class:`ReferenceDictionaryError` when ``exclude_dic`` names a file
+    that does not exist and ``allow_missing_reference`` is False. The companion
+    ``.aff`` is *not* fatal - expanding affix rules is an optimisation, and
+    matching bare head words is a legitimate (if weaker) mode.
+    """
+    if not exclude_dic:
+        logger.warning(
+            "De-duplication against the base English dictionary is DISABLED "
+            "(no --exclude-dic); the output will contain every word en_US "
+            "already covers."
+        )
+        return None, None
+    if not os.path.exists(exclude_dic):
+        if allow_missing_reference:
+            logger.warning(
+                "Reference dictionary %s not found; continuing WITHOUT "
+                "de-duplication because --allow-missing-reference was given. "
+                "Expect a substantially larger dictionary.",
+                exclude_dic,
+            )
+            return None, None
+        raise ReferenceDictionaryError(
+            f"de-duplication reference dictionary not found: {exclude_dic!r}. "
+            f"The default is the shipped copy at {EN_US_DIC!r}; pass "
+            f"--exclude-dic to point somewhere else, or "
+            f"--allow-missing-reference to build deliberately without de-dup."
+        )
+    if exclude_aff and not os.path.exists(exclude_aff):
+        logger.warning(
+            "Reference affix file %s not found; de-duplicating against bare "
+            "en_US head words only (derived forms such as 'unwillingness' will "
+            "not be recognised as already covered).",
+            exclude_aff,
+        )
+        return exclude_dic, None
+    return exclude_dic, exclude_aff
 
 
 def load_reference_words(path: str) -> set[str]:
@@ -656,6 +1219,19 @@ def collapse_hyphenated_words(
     return result
 
 
+def _fewest_capitals_first(word: str) -> tuple:
+    """Sort key preferring the least-capitalised surface form (``Tylenol`` > ``TYLENOL``).
+
+    The project's casing convention, first established in
+    :func:`collapse_case_variants`: a Title-case entry also accepts its all-caps
+    form, whereas an all-caps entry does not accept the Title-case one, so when
+    only one capitalised variant can survive it should be the one with the
+    fewest upper-case letters. The raw string is the final tie-break so the order
+    is total and never depends on set iteration order.
+    """
+    return (sum(1 for ch in word if ch.isupper()), word)
+
+
 def collapse_case_variants(words: Iterable[str]) -> set[str]:
     """Collapse case-only duplicates (``Cytokine``/``CYTOKINE``/``cytokine``).
 
@@ -686,12 +1262,108 @@ def collapse_case_variants(words: Iterable[str]) -> set[str]:
             continue
         # No lower-case form: keep the variant with the fewest capital letters
         # (ties broken alphabetically for deterministic output).
-        best = min(
-            variants,
-            key=lambda w: (sum(1 for ch in w if ch.isupper()), w),
-        )
+        best = min(variants, key=_fewest_capitals_first)
         result.add(best)
     return result
+
+
+def classify_hunspell_casing(word: str) -> str:
+    """spellbook's ``classify_casing`` (spellbook-0.4.2 ``src/lib.rs:462``).
+
+    Returns one of ``"none"`` (all lower), ``"init"`` (only the first letter
+    capital), ``"all"`` (no lower-case letters), ``"pascal"`` (first letter
+    capital plus other capitals) or ``"camel"`` (first letter lower, some other
+    capital). Mirrors Hunspell's NOCAP / INITCAP / ALLCAP / HUHINITCAP / HUHCAP.
+    """
+    upper = sum(1 for ch in word if ch.isupper())
+    lower = sum(1 for ch in word if ch.islower())
+    if upper == 0:
+        return "none"
+    first_capital = word[0].isupper()
+    if first_capital and upper == 1:
+        return "init"
+    if lower == 0:
+        return "all"
+    if first_capital:
+        return "pascal"
+    return "camel"
+
+
+# Head words shorter than this are never de-capitalised. Two-letter names are
+# overwhelmingly acronyms (``CT``, ``PE``, ``RA``) whose capitalisation is the
+# point, and the win from de-casing them is negligible.
+MIN_DECAPITALISE_LEN = 3
+
+
+def add_lowercase_headwords(
+    words: Iterable[str], min_len: int = MIN_DECAPITALISE_LEN
+) -> tuple[set[str], dict[str, str]]:
+    """Make capitalised head words accept their lower-cased input.
+
+    WHY. spellbook only tries the lower-cased form of a word when the *input*
+    was already capitalised. ``Checker::spell_casing`` (checker.rs:194) routes an
+    all-lower-case input straight to an exact lookup, and only reaches
+    ``spell_casing_title`` - which is what tries the lower-case form - for
+    ``Casing::Init`` / ``Casing::All`` input. So a Title-case head word does NOT
+    accept its lower-case input: with the shipped dictionary ``Eclampsia`` checks
+    true but ``eclampsia`` checks false. Measured on the shipped dictionaries,
+    case-only failures are 3.4% of flagged token *occurrences* in-sample and
+    4.1% held-out, and 10,011 of 25,703 head words (39%) are capitalised with no
+    lower-case twin.
+
+    spellbook exposes ``check_lower_as_title(true)`` to fix this at runtime, but
+    that costs a second lookup on every lower-case word: perf-fix measured 1.294
+    vs 0.947 us/word, a **1.4x** check cost, on the UI path. Doing it in the
+    dictionary is free at runtime and symmetric, so this is the adopted route.
+
+    WHAT. For every head word that is capitalised and has no lower-case twin:
+
+    * ``init`` (``Eclampsia``) - **replace** with the lower-case form. A
+      lower-case head word accepts lower, Title and ALL-CAPS input via
+      ``spell_casing_title`` / ``spell_casing_upper``, so nothing is lost and the
+      dictionary does not grow.
+    * ``all`` / ``pascal`` / ``camel`` (``NPO``, ``HbA1c``, ``Anti-GD1a``) -
+      **add** the lower-case twin and keep the original. A lower-case twin still
+      does not accept a Pascal input (``hba1c`` does not match ``HbA1c``, because
+      spellbook's ``titlecase`` lower-cases the tail), so the original is needed
+      for that casing.
+
+    Words shorter than ``min_len`` are left alone, and a word is never touched
+    when its lower-case form is already a head word (that group is handled by
+    :func:`collapse_case_variants`).
+
+    Returns ``(words, flags)`` where ``flags`` maps each *added* lower-case twin
+    to the flag string of the head word it came from, so an added twin keeps its
+    affix rules (``Eclampsia/S`` must yield ``eclampsia/S``, not a bare
+    ``eclampsia`` that rejects ``eclampsias``). Replaced words inherit the
+    original's flags automatically because the caller keys flags by word.
+    """
+    words = set(words)
+    lower_present = {w for w in words if w == w.lower()}
+    result: set[str] = set()
+    added_flags: dict[str, str] = {}
+    # Iterated in a fixed order, NOT set order. Two capitalised variants of the
+    # same lower group (``HBS`` + ``HbS``, reachable via --keep-case-variants) map
+    # to the SAME twin key ``hbs``, and a last-write-wins assignment over set
+    # order made the twin's inherited flags depend on PYTHONHASHSEED - the same
+    # bug class as _collapse_by_suffix. Preferring the fewest-capitals source
+    # matches collapse_case_variants' documented casing convention.
+    for word in sorted(words, key=_fewest_capitals_first):
+        casing = classify_hunspell_casing(word)
+        if len(word) < min_len or word.lower() in lower_present:
+            result.add(word)
+            continue
+        if casing == "init":
+            result.add(word.lower())
+        elif casing in ("all", "pascal", "camel"):
+            result.add(word)
+            twin = word.lower()
+            result.add(twin)
+            # setdefault + the sort above = the fewest-capitals source wins.
+            added_flags.setdefault(twin, word)
+        else:
+            result.add(word)
+    return result, added_flags
 
 
 def ensure_must_have_terms(
@@ -915,6 +1587,69 @@ def load_reference_words_expanded(dic_path: str, aff_path: str) -> set[str]:
     return reference
 
 
+def _twin_removal_preference(word: str) -> tuple:
+    """Sort key ordering the candidates a collapse pass may drop, best target first.
+
+    When a generated affix form matches several stored head words that share one
+    lower-cased form (``Hb`` + ``S`` -> ``hbs``, and the list holds both ``HbS``
+    and ``hbs``), exactly one of them is dropped. This key decides which.
+
+    TIE-BREAK: keep the CAPITALISED form, drop the lower-case twin. Rationale, in
+    order of weight:
+
+    1. **The capitalised form is the one UMLS actually supplied; the lower-case
+       twin is synthetic.** By the time the collapse passes run,
+       :func:`collapse_case_variants` has already reduced each lower-cased group
+       to a single form (and would have kept the lower-case one had UMLS supplied
+       it), and :func:`add_lowercase_headwords` then *adds* the lower-case twin of
+       every capitalised-only head word. So a surviving ``HbS``/``hbs`` pair is
+       always "real term + twin we invented", and dropping our own convenience
+       entry loses less than dropping the source-vocabulary term.
+    2. **Acronyms ending in ``S`` are not plurals.** ``HbS`` (sickle haemoglobin),
+       ``IBS``, ``CRPS``, ``TTS``, ``ROS``, ``UTIs`` are being matched as the
+       plural of ``Hb``/``IB``/``CRP``/``TT``/``RO``/``UTI`` only because the
+       ``SFX S`` rule fires on the trailing letter. Silently deleting the
+       acronym - the form a clinician actually types - is the worst possible
+       outcome of that misfire, so the misfire must never eat the acronym.
+    3. Among capitalised variants the *fewest*-capital one survives (``Hbs`` over
+       ``HBS``), matching :func:`collapse_case_variants`, because a Title-case
+       entry also accepts its all-caps form whereas the reverse is not true.
+
+    The tuple is a total order (casing class, capital count, then the raw string)
+    so the winner is a pure function of the word set and never depends on set
+    iteration order.
+    """
+    return (
+        0 if not any(ch.isupper() for ch in word) else 1,
+        -sum(1 for ch in word if ch.isupper()),
+        word,
+    )
+
+
+def _lower_map(words: Iterable[str]) -> dict[str, str]:
+    """Map ``word.lower() -> word`` deterministically; capitalised twin survives.
+
+    WHY THIS EXISTS. The previous implementation built this map with
+    ``setdefault`` while iterating a ``set``, commented as "first-seen wins for
+    deterministic behaviour". That was false: a ``set`` of strings iterates in
+    hash order and string hashing is randomised per process unless
+    ``PYTHONHASHSEED`` is pinned. Four generator runs from identical inputs
+    produced four different ``medical.dic`` files differing in 3-6 capitalised
+    entries (``HbS``, ``UTIs``, ``IBS``, ``CRPS``, ``TTS``, ``ACTUATS``, ``ROS``)
+    - a clinical term could vanish from a regenerated dictionary with no test
+    failing.
+
+    Sorting before the ``setdefault`` makes the winner deterministic. The value
+    stored is the word that will be *removed* if a collapse matches it, so the
+    sort puts the preferred removal target first - see
+    :func:`_twin_removal_preference`.
+    """
+    lower_map: dict[str, str] = {}
+    for word in sorted(words, key=_twin_removal_preference):
+        lower_map.setdefault(word.lower(), word)
+    return lower_map
+
+
 def _collapse_by_suffix(
     words: Iterable[str],
     flag: str,
@@ -939,10 +1674,9 @@ def _collapse_by_suffix(
         return words, {}
 
     # Lower-cased lookup so a generated form can find its stored entry
-    # regardless of casing. First-seen wins for deterministic behaviour.
-    lower_map: dict[str, str] = {}
-    for word in words:
-        lower_map.setdefault(word.lower(), word)
+    # regardless of casing. Where a capitalised acronym and its lower-case twin
+    # collide, the acronym is the one kept (see _twin_removal_preference).
+    lower_map = _lower_map(words)
 
     flags: dict[str, str] = {}
     removed: set[str] = set()
@@ -1011,16 +1745,214 @@ def collapse_genitives(
     return _collapse_by_suffix(words, GENITIVE_FLAG, rules)
 
 
+def collapse_attested_pairs(
+    words: Iterable[str],
+    classes: Optional[dict[str, list[tuple[str, str]]]] = None,
+) -> tuple[set[str], dict[str, str]]:
+    """Collapse attested Latin/Greek plural pairs onto their singular.
+
+    Same shape as :func:`collapse_plurals`, but for the irregular classes in
+    :data:`LATIN_PLURAL_CLASSES` (``alveolus``/``alveoli``, ``areola``/``areolae``,
+    ``acetabulum``/``acetabula``, ``dermatosis``/``dermatoses``,
+    ``pneumothorax``/``pneumothoraces``).
+
+    The crucial safety property: a head word is only tagged with a plural flag
+    when the *irregular plural is itself present in the source data*. The rules
+    therefore never invent a plural - ``diverticulosis`` does not gain a
+    ``/G`` flag, because ``diverticuloses`` is not a word UMLS contains. That is
+    what keeps the false-accept cost of these rules near zero; a blanket
+    ``-is -> -es`` rule instead would have invented ~1,200 non-words.
+
+    Returns ``(remaining_words, flags)`` where ``flags`` maps the kept singular to
+    its affix flag string.
+    """
+    if classes is None:
+        classes = LATIN_PLURAL_CLASSES
+    words = set(words)
+    # Same deterministic lower-cased lookup as _collapse_by_suffix; the previous
+    # set-ordered ``setdefault`` made the winner depend on PYTHONHASHSEED.
+    lower_map = _lower_map(words)
+
+    flags: dict[str, str] = {}
+    removed: set[str] = set()
+    for word in sorted(words, key=lambda w: (w.lower(), w)):
+        if word in removed:
+            continue
+        lw = word.lower()
+        for flag, rules in classes.items():
+            for strip, add in rules:
+                if not lw.endswith(strip):
+                    continue
+                derived = lw[: -len(strip)] + add
+                if derived == lw:
+                    continue
+                target = lower_map.get(derived)
+                if target is None or target == word or target in removed:
+                    continue
+                removed.add(target)
+                flags[word] = flags.get(word, "") + flag
+                break
+    return {word for word in words if word not in removed}, flags
+
+
+def load_mesh_words(
+    mesh_file: str,
+    kinds: Optional[set[str]] = None,
+    require_whole_label: bool = True,
+) -> set[str]:
+    """Curated single-word head words contributed by a MeSH RDF release.
+
+    Thin wrapper over :mod:`mesh_source` (which owns all MeSH parsing - do not
+    reimplement it here). Returns tokens that are NOT already covered by the
+    caller's word list or the de-duplication reference, so the merge is additive
+    and the size effect is directly observable in the log.
+
+    The filter set is the one measured in ``/workspace/scratch_mesh/MESH_REPORT.md``,
+    not the module's looser defaults:
+
+    * kinds ``{TopicalDescriptor, SCR_Disease, SCR_Protocol, SCR_Anatomy}`` -
+      drops the 611k ``SCR_Chemical`` and 92k ``SCR_Organism`` labels and the
+      ``SCR_Population`` ethnic/language proper nouns;
+    * tree branches ``B`` and ``Z`` excluded, but only when *every* tree number
+      of a term is excluded (``Onchocerciasis`` is Z01+C03 and must survive);
+    * ``require_whole_label`` - a token that is itself a complete MeSH label is a
+      curated NLM term name; a token only ever seen inside a longer phrase is
+      ``ratti``-class Latin epithets, eponym surnames and gene fragments. This
+      one lever is the difference between +14.6k real words and +35k of which
+      ~20k is junk, i.e. a net regression.
+
+    Licensing: MeSH redistribution requires the phrase "Courtesy of the U.S.
+    National Library of Medicine" to appear conspicuously, and a frozen snapshot
+    must say so. :func:`provenance_comment` records the release year in the
+    ``.dic`` header; ``THIRD_PARTY_NOTICES.md`` (owned by another agent) carries
+    the attribution itself. A build that includes MeSH is NOT equivalent to a
+    FREE_SAB-only build.
+    """
+    import mesh_source as mesh
+
+    if kinds is None:
+        kinds = {
+            "TopicalDescriptor",
+            "SCR_Disease",
+            "SCR_Protocol",
+            "SCR_Anatomy",
+        }
+    structure = mesh.scan_mesh(mesh_file)
+    stats = mesh.FilterStats(sample_limit=0)
+    terms = mesh.extract_terms(
+        mesh.iter_terms(mesh_file, structure=structure), kinds=kinds, stats=stats
+    )
+    out: set[str] = set()
+    labels = 0
+    for term in terms:
+        labels += 1
+        tokens = list(mesh.extract_words(term.label))
+        # Exactly one surviving token IS the whole-label condition (the same
+        # definition mesh_source.analyze uses for its "whole-label" tier): a
+        # label like "Aspirin/administration & dosage" yields three tokens and
+        # contributes none, so "Aspirin" can only enter via a label that is
+        # itself just "Aspirin". Multi-word labels cannot be .dic entries at all.
+        if len(tokens) != 1:
+            continue
+        token = tokens[0]
+        if mesh.reject_token(token) is not None:
+            continue
+        if not require_whole_label:
+            out.add(token)
+            continue
+        out.add(token)
+    logger.info(
+        "MeSH %s: %d curated single-word candidate(s) from %d kept label(s)",
+        mesh.MESH_YEAR,
+        len(out),
+        labels,
+    )
+    return out
+
+
+def provenance_comment(
+    entry_count: int,
+    umls_location: str = "",
+    included_sab: Optional[set[str]] = None,
+    generated_utc: Optional[str] = None,
+    mesh_year: Optional[int] = None,
+) -> list[str]:
+    """Build the ``#``-prefixed provenance header for ``medical.dic``.
+
+    Nothing used to record which UMLS release produced a shipped dictionary, so
+    a stale ``medical.dic`` was indistinguishable from a fresh one. The header is
+    emitted as full-line ``#`` comments *before* the count line, which
+    ``spellbook`` 0.4.2 skips explicitly (``aff/parser.rs`` skips ``#`` lines
+    before the count and in the body). Two constraints that follow from that
+    parser and MUST be honoured:
+
+    * a comment must occupy its own line - an inline ``word # note`` is stored as
+      the literal word ``"word # note"``;
+    * any *entry* line starting with ``#`` is silently dropped, so
+      :func:`write_dictionary` asserts that no generated word begins with ``#``.
+
+    The count line is only a capacity hint and is never validated against the
+    real entry count, so the header does not need to be counted.
+    """
+    release = detect_umls_release(umls_location) if umls_location else "unknown"
+    sabs = ", ".join(sorted(included_sab)) if included_sab else "(all sources)"
+    stamp = generated_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    lines = [
+        "# medical.dic - generated by src/medical_dictionary_generator/main.py",
+        f"# UMLS release: {release}",
+        f"# source vocabularies (SAB): {sabs}",
+    ]
+    if mesh_year:
+        # NLM's terms require a frozen snapshot to say it is frozen.
+        lines.append(
+            f"# MeSH {mesh_year} (does NOT reflect the most current NLM data); "
+            f"Courtesy of the U.S. National Library of Medicine"
+        )
+    lines += [
+        f"# generated (UTC): {stamp}",
+        f"# entries: {entry_count}",
+    ]
+    return lines
+
+
+def detect_umls_release(meta_dir: str) -> str:
+    """Best-effort UMLS release identifier for a ``META`` directory.
+
+    Prefers ``MRSAB.RRF`` (field 10 is the release each source was loaded from;
+    the modal value across sources is the release of the whole metafile set),
+    falls back to a ``YYYY[AB][AB]`` pattern in the path, else ``"unknown"``.
+    """
+    rsab = os.path.join(meta_dir, "MRSAB.RRF")
+    if os.path.exists(rsab):
+        counts: Counter[str] = Counter()
+        try:
+            with open(rsab, "r", encoding="utf-8", errors="replace") as handle:
+                for raw in handle:
+                    parts = raw.split("|")
+                    if len(parts) > 9 and parts[9]:
+                        counts[parts[9]] += 1
+        except OSError:
+            counts.clear()
+        if counts:
+            return counts.most_common(1)[0][0]
+    match = re.search(r"(\d{4}[A-Z][A-Z])", os.path.abspath(meta_dir))
+    return match.group(1) if match else "unknown"
+
+
 def write_dictionary(
     words: Iterable[str],
     output_dir: str = OUTPUT_DIR,
     flags: Optional[dict[str, str]] = None,
+    provenance: Optional[Iterable[str]] = None,
 ) -> tuple[str, str]:
     """Write the `medical.dic` and `medical.aff` files.
 
     ``flags`` optionally maps a word to the Hunspell affix flag string it should
     carry (e.g. ``{"millilitre": "S"}`` -> ``millilitre/S``), which lets a single
     head word also accept its affixed (e.g. plural) forms.
+
+    ``provenance`` optionally supplies full-line ``#`` comment lines (see
+    :func:`provenance_comment`) written before the count line.
 
     Returns the paths of the written `(dic, aff)` files.
     """
@@ -1029,10 +1961,22 @@ def write_dictionary(
     # Case-insensitive, then case-sensitive sort for stable, readable output.
     sorted_words = sorted(set(words), key=lambda w: (w.lower(), w))
 
+    # spellbook silently *drops* any entry line that starts with '#', so a word
+    # like that would vanish from the dictionary without any error. Nothing in
+    # UMLS starts with '#', but assert rather than trust.
+    hashy = [w for w in sorted_words if w.startswith("#")]
+    if hashy:
+        raise ValueError(
+            f"refusing to emit {len(hashy)} word(s) starting with '#', which "
+            f"spellbook would silently drop as comments: {hashy[:5]}"
+        )
+
     dic_path = os.path.join(output_dir, "medical.dic")
     aff_path = os.path.join(output_dir, "medical.aff")
 
     with open(dic_path, "w", encoding="utf-8", newline="\n") as dic:
+        for line in provenance or ():
+            dic.write(f"{line}\n")
         dic.write(f"{len(sorted_words)}\n")
         for word in sorted_words:
             flag = flags.get(word)
@@ -1060,8 +2004,22 @@ def generate(
     include_licensed: bool = False,
     mrsty_file: Optional[str] = MRSTY_FILE,
     extra_sources: Optional[Iterable[str]] = None,
+    allow_missing_reference: bool = False,
+    dedup_irregular_plurals: bool = True,
+    stamp_provenance: bool = True,
+    emit_hyphen_sub_parts: bool = True,
+    decapitalise: bool = True,
+    mesh_file: Optional[str] = None,
 ) -> tuple[str, str]:
     """End-to-end generation of the medical Hunspell/MySpell dictionary.
+
+    ``allow_missing_reference`` downgrades a missing ``exclude_dic`` from a
+    :class:`ReferenceDictionaryError` to a warning (CLI:
+    ``--allow-missing-reference``); it exists for deliberate no-dedup runs and
+    must not be the default - a silently missing reference inflated the output by
+    ~37% while looking like a normal build. ``stamp_provenance`` writes the
+    UMLS release / SAB set / run date / entry count as ``#`` comment lines at the
+    top of ``medical.dic``.
 
     ``included_sab`` selects the source vocabularies to keep; ``None`` uses the
     freely redistributable default (:data:`FREE_SAB`). ``include_licensed`` adds
@@ -1077,6 +2035,7 @@ def generate(
         sources.extend(extra_sources)
     for source in sources:
         logger.info("Parsing %s", source)
+    DROP_COUNTS.clear()
     if included_sab is None:
         included_sab = set(FREE_SAB)
     if include_licensed and included_sab:
@@ -1093,6 +2052,14 @@ def generate(
         len(included_sab) if included_sab else "all",
         ", ".join(sorted(included_sab)) if included_sab else "(all)",
     )
+    # Validate the de-dup reference *before* spending ~3 minutes streaming
+    # MRCONSO, so a wrong path fails immediately instead of silently producing a
+    # bloated dictionary.
+    exclude_dic, exclude_aff = resolve_reference_dictionary(
+        exclude_dic=exclude_dic,
+        exclude_aff=exclude_aff,
+        allow_missing_reference=allow_missing_reference,
+    )
     exclude_cuis: set[str] = set()
     if mrsty_file:
         # Drop taxonomy / organism concepts (species of bacteria, fungi, etc.).
@@ -1107,6 +2074,36 @@ def generate(
         exclude_cuis=exclude_cuis,
     )
     logger.info("Extracted %d unique words", len(words))
+    log_parse_drop_counts()
+    mesh_year: Optional[int] = None
+    if mesh_file:
+        # MeSH is merged BEFORE de-duplication so ordinary English MeSH labels
+        # (there are ~17k of them) are removed again by the normal pipeline and
+        # the log shows the true additive contribution.
+        import mesh_source as mesh
+
+        before = len(words)
+        mesh_words = load_mesh_words(mesh_file)
+        words |= mesh_words
+        mesh_year = mesh.MESH_YEAR
+        logger.info(
+            "Merged curated MeSH %s vocabulary; %d -> %d words",
+            mesh.MESH_YEAR,
+            before,
+            len(words),
+        )
+    if emit_hyphen_sub_parts:
+        # Emit the hyphen-separated parts as standalone entries: the Rust
+        # tokenizer never asks about a hyphenated token, so a hyphenated head
+        # word is unreachable. Runs BEFORE de-duplication so ordinary English
+        # parts are removed again by the normal pipeline.
+        before = len(words)
+        words = add_hyphen_sub_parts(words)
+        logger.info(
+            "Emitted hyphen sub-parts as standalone entries; %d -> %d words",
+            before,
+            len(words),
+        )
     reference: set[str] = set()
     if exclude_dic:
         # Expand the reference dictionary with its affix rules so derived forms
@@ -1154,6 +2151,22 @@ def generate(
         words = ensure_must_have_terms(words, reference=reference)
         if len(words) != before:
             logger.info("Final word count after must-have re-add: %d", len(words))
+    case_twins: dict[str, str] = {}
+    if decapitalise:
+        # Make capitalised head words accept their lower-cased input, which
+        # spellbook does not do for a capitalised head word. Runs AFTER the
+        # case-variant collapse (so it only sees genuinely capitalised-only
+        # names) and BEFORE the affix collapses (so an added lower-case twin
+        # picks up its /S and /M flags from the normal passes rather than
+        # needing flags carried across).
+        before = len(words)
+        words, case_twins = add_lowercase_headwords(words)
+        logger.info(
+            "De-capitalised capitalised-only head words so lower-case input "
+            "matches; %d -> %d words",
+            before,
+            len(words),
+        )
     head_flags: dict[str, str] = {}
     if dedup_plurals:
         # Apply the medical.aff "SFX S" rule: drop a stored plural when its
@@ -1182,7 +2195,38 @@ def generate(
             before - len(words),
             len(words),
         )
-    dic_path, aff_path = write_dictionary(words, output_dir=output_dir, flags=head_flags)
+    if dedup_irregular_plurals:
+        # Apply the medical.aff Latin/Greek plural classes (I/E/U/G/X), but only
+        # to pairs UMLS itself contains - see collapse_attested_pairs.
+        before = len(words)
+        words, latin_flags = collapse_attested_pairs(words)
+        for word, flag in latin_flags.items():
+            head_flags[word] = head_flags.get(word, "") + flag
+        logger.info(
+            "Collapsed %d irregular (Latin/Greek) plural duplicates; %d remain",
+            before - len(words),
+            len(words),
+        )
+    if case_twins:
+        # An added lower-case twin of an ALL/Pascal head word (npo <- NPO) must
+        # carry the affix flags its source ended up with, or "npos" would be
+        # rejected while "NPOs" is accepted. The flag passes above key by word,
+        # so they never see the twin.
+        for twin, source in case_twins.items():
+            if source in head_flags and twin not in head_flags:
+                head_flags[twin] = head_flags[source]
+
+    provenance = None
+    if stamp_provenance:
+        provenance = provenance_comment(
+            entry_count=len(words),
+            umls_location=umls_location,
+            included_sab=included_sab,
+            mesh_year=mesh_year,
+        )
+    dic_path, aff_path = write_dictionary(
+        words, output_dir=output_dir, flags=head_flags, provenance=provenance
+    )
     logger.info("Wrote %s and %s", dic_path, aff_path)
     return dic_path, aff_path
 
@@ -1249,6 +2293,71 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Do not re-add the curated must-have clinical terms after filtering.",
     )
     parser.add_argument(
+        "--allow-missing-reference",
+        dest="allow_missing_reference",
+        action="store_true",
+        help=(
+            "Build WITHOUT de-duplication even if --exclude-dic points at a "
+            "missing file. By default a missing reference is a hard error, "
+            "because a silent no-op inflated the dictionary by ~37%% while "
+            "looking like a normal run. Use this deliberately, never by "
+            "accident."
+        ),
+    )
+    parser.add_argument(
+        "--keep-irregular-plurals",
+        dest="dedup_irregular_plurals",
+        action="store_false",
+        help=(
+            "Keep explicit Latin/Greek plural entries instead of collapsing "
+            "attested pairs onto a flagged singular (e.g. keep both 'alveolus' "
+            "and 'alveoli' rather than 'alveolus/I')."
+        ),
+    )
+    parser.add_argument(
+        "--keep-hyphen-subparts",
+        dest="emit_hyphen_sub_parts",
+        action="store_false",
+        help=(
+            "Do not emit the hyphen-separated parts of a compound as their own "
+            "entries. On by default because the Rust tokenizer splits on '-', so "
+            "a hyphenated head word can never be matched from prose."
+        ),
+    )
+    parser.add_argument(
+        "--keep-capitalisation",
+        dest="decapitalise",
+        action="store_false",
+        help=(
+            "Do not de-capitalise capitalised-only head words. On by default "
+            "because spellbook does NOT accept a lower-case input for a "
+            "capitalised head word (Eclampsia checks true, eclampsia false), and "
+            "the runtime alternative check_lower_as_title(true) costs 1.4x per "
+            "check. Off, the dictionary keeps UMLS's sentence casing verbatim."
+        ),
+    )
+    parser.add_argument(
+        "--no-provenance-stamp",
+        dest="stamp_provenance",
+        action="store_false",
+        help=(
+            "Do not write the '#'-comment provenance header (UMLS release, SAB "
+            "set, run date, entry count) at the top of medical.dic."
+        ),
+    )
+    parser.add_argument(
+        "--mesh-file",
+        default=None,
+        help=(
+            "Path to a MeSH RDF N-Triples release (mesh2026.nt.gz, gzipped or "
+            "plain) to merge as an additional curated source. OFF by default: "
+            "MeSH carries its own NLM redistribution obligations (attribution + "
+            "a frozen-snapshot disclosure) and adds ~14.6k head words. Use the "
+            "YEAR-SPECIFIC URL - the year-agnostic path is stale. See "
+            "mesh_source.py and /workspace/scratch_mesh/MESH_REPORT.md."
+        ),
+    )
+    parser.add_argument(
         "--mrsty-file",
         default=MRSTY_FILE,
         help=(
@@ -1296,7 +2405,37 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default="RXNCONSO.RRF",
         help="RxNorm concept file name inside --rxnorm-location (default: RXNCONSO.RRF).",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--icd10cm-source",
+        default=None,
+        help=(
+            "NOT IMPLEMENTED - passing it is a hard error. Intended future path "
+            "to a CDC/NCHS ICD-10-CM code list to use instead of the UMLS "
+            "ICD10CM copy. The UMLS copy is licence category 4 (US) / 3 "
+            "(non-US), because NLM's agreement with CDC/NCHS covers use within "
+            "UMLS rather than downstream republication, so a shippable build "
+            "should source those terms from the free CDC/NCHS download "
+            "(https://www.cdc.gov/nchs/icd/icd10cm.htm). No code reads this "
+            "flag, so it is rejected rather than accepted-and-ignored: silently "
+            "ignoring it let a caller believe the licensing question was "
+            "resolved when the output was still built from the UMLS copy."
+        ),
+    )
+    args = parser.parse_args(argv)
+    if args.icd10cm_source:
+        # Fail loudly and BEFORE any work: a build takes ~3 minutes streaming
+        # MRCONSO, and a silently-ignored flag is the exact failure mode this
+        # generator has been bitten by elsewhere (see --allow-missing-reference).
+        parser.error(
+            "--icd10cm-source is not implemented: nothing reads it, so passing "
+            f"it ({args.icd10cm_source!r}) would have no effect. The output "
+            "would still be built from the UMLS ICD10CM copy, which is licence "
+            "category 4 (US) / 3 (non-US) and is NOT cleared for downstream "
+            "redistribution. Omit the flag; sourcing ICD-10-CM terms from the "
+            "free CDC/NCHS download is unimplemented work, not a path to "
+            "point at."
+        )
+    return args
 
 
 if __name__ == "__main__":
@@ -1321,4 +2460,10 @@ if __name__ == "__main__":
         include_licensed=args.include_licensed,
         mrsty_file=args.mrsty_file or None,
         extra_sources=extra_sources or None,
+        allow_missing_reference=args.allow_missing_reference,
+        dedup_irregular_plurals=args.dedup_irregular_plurals,
+        stamp_provenance=args.stamp_provenance,
+        emit_hyphen_sub_parts=args.emit_hyphen_sub_parts,
+        decapitalise=args.decapitalise,
+        mesh_file=args.mesh_file or None,
     )
