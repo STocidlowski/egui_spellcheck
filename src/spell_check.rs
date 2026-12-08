@@ -1720,11 +1720,21 @@ impl<'t> SpellCheckTextEdit<'t> {
         //
         // Results are cached keyed by the clicked word + context signature,
         // because the menu stays open across frames.
+        //
+        // `suggestions_pending` is assigned only by the native branch below, so it
+        // is declared `mut` only on native: on `wasm32` nothing writes it and
+        // `unused_mut` is a warning, and CI builds wasm under `-D warnings`.
+        #[cfg(not(target_arch = "wasm32"))]
         let mut suggestions_pending = false;
+        #[cfg(target_arch = "wasm32")]
+        let suggestions_pending = false;
         let sugg = if clicked.word.is_empty() {
             Vec::new()
         } else {
             let sugg_id = id.with("spell_suggestions");
+            // `want_key` exists to match an in-flight background request to the
+            // word the menu has moved on to, so it is native-only too.
+            #[cfg(not(target_arch = "wasm32"))]
             let want_key = suggestion_key(&clicked.word, ctx_signature);
             let mut cached_sugg: CachedSuggestions =
                 ui.data(|d| d.get_temp(sugg_id)).unwrap_or_default();
@@ -1822,6 +1832,11 @@ impl<'t> SpellCheckTextEdit<'t> {
                 ui.label(egui::RichText::new("Fix typo:").weak());
 
                 let mut replacement: Option<String> = None;
+                // `suggestions_pending` is always `false` on `wasm32` (see its
+                // declaration): suggestions are computed inline there, so a lookup
+                // is never pending. The branch is kept for both targets rather than
+                // `cfg`-gated, because gating the `if` would also drop the `else if`
+                // below and lose the "(no suggestions)" label on wasm.
                 if suggestions_pending {
                     // Suggestions are still being computed off-thread. The worker
                     // calls `request_repaint` when it finishes, so this is only a
@@ -2026,6 +2041,11 @@ struct CachedSuggestions {
 /// Key tying an in-flight suggestion request to the `(word, context)` it was
 /// made for, so a late result for a word the menu has moved off is discarded
 /// rather than shown under the wrong word.
+///
+/// Native-only: in-flight requests only exist when there is a worker to send
+/// them to, so on `wasm32` this would be dead code (and CI builds wasm under
+/// `-D warnings`).
+#[cfg(not(target_arch = "wasm32"))]
 fn suggestion_key(word: &str, signature: u64) -> u64 {
     hash_text(word) ^ signature.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
@@ -2503,6 +2523,79 @@ mod tests {
                 hashy.len()
             );
         }
+    }
+
+    #[cfg(feature = "medical-en")]
+    #[test]
+    fn medical_dic_affix_flags_are_all_declared_in_medical_aff() {
+        // Every affix flag a `.dic` entry references must be declared by a
+        // `SFX`/`PFX` rule in the paired `.aff`, or spellbook silently drops that
+        // entry's derived forms.
+        //
+        // This is not a hypothetical. Swapping the regenerated `medical.dic`
+        // against the previous `medical.aff` -- a plausible mistake, since the two
+        // files are generated together but edited by hand -- makes spellbook
+        // *parse successfully* and quietly stop expanding: `acetabula` and `alveoli`
+        // both check false, because the flags that produce them are gone. Nothing
+        // errors. The old `.aff` declared only `M` and `S`; the regenerated `.dic`
+        // uses `E G I M S U X`.
+        //
+        // Two existing tests happen to fail in that scenario, but only incidentally
+        // (an ICONV/BREAK parse error), so nothing here actually compares the flag
+        // sets. This test is the direct guard, and it is what makes the pairing
+        // requirement enforceable for every future regeneration rather than a
+        // comment in a commit message.
+        let mut used: BTreeSet<String> = BTreeSet::new();
+        for line in dic_entry_lines(MEDICAL_DIC) {
+            // spellbook splits `word/FLAGS` on the first slash
+            // (`aff/parser.rs::split_word_and_flagset_naive`) and, with the
+            // default `FLAG Alpha` type (neither bundled .aff sets `FLAG long`),
+            // treats each *character* of the flagset as its own flag. So `x/US`
+            // carries U and S, not a flag named "US".
+            if let Some((_, flags)) = line.split_once('/') {
+                for flag in flags.trim().chars() {
+                    if !flag.is_whitespace() {
+                        used.insert(flag.to_string());
+                    }
+                }
+            }
+        }
+        assert!(
+            !used.is_empty(),
+            "medical.dic declares no affix flags at all -- either the file is \
+             wrong or this test's parser stopped matching the format"
+        );
+
+        let mut declared: BTreeSet<String> = BTreeSet::new();
+        for line in MEDICAL_AFF.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            // `SFX <flag> <cross> <number>` is the header form and declares the
+            // flag; `SFX <flag> <cross> <strip> <add> <cond>` are the rules. Both
+            // start with the flag in field 1, which is all this needs.
+            if (fields.first() == Some(&"SFX") || fields.first() == Some(&"PFX"))
+                && fields.len() >= 2
+            {
+                declared.insert(fields[1].to_string());
+            }
+        }
+        assert!(
+            !declared.is_empty(),
+            "medical.aff declares no affix rules at all -- either the file is \
+             wrong or this test's parser stopped matching the format"
+        );
+
+        let missing: Vec<&String> = used.difference(&declared).collect();
+        assert!(
+            missing.is_empty(),
+            "medical.dic uses affix flag(s) {missing:?} that medical.aff does not \
+             declare (aff declares {declared:?}). spellbook parses this pair \
+             successfully and silently drops every derived form -- the .dic and \
+             .aff must always be regenerated and staged together."
+        );
     }
 
     #[cfg(feature = "medical-en")]

@@ -52,9 +52,9 @@ Title-case token matched a Title-case head word exactly; that is not a failure.)
 ## 2. Two routes, measured
 
 Measured with a faithful Python model of `word_spans` + `spell_casing` + SFX
-expansion (`/workspace/scratch_casefix/engine.py`, `affix.py`) on the verifier's
-own pools (`joined_free3.txt` in-sample, `joined_held.txt` held-out SNOMEDCT/MDR),
-against the shipped dictionaries as baseline.
+expansion (a throwaway harness, not checked in) on pools rebuilt from MRCONSO --
+an in-sample free-SAB pool and a held-out SNOMEDCT/MDR pool -- against the
+shipped dictionaries as baseline.
 
 | route | in-sample | held-out | runtime cost |
 | --- | --- | --- | --- |

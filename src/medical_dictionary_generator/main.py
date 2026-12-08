@@ -1807,8 +1807,9 @@ def load_mesh_words(
     caller's word list or the de-duplication reference, so the merge is additive
     and the size effect is directly observable in the log.
 
-    The filter set is the one measured in ``/workspace/scratch_mesh/MESH_REPORT.md``,
-    not the module's looser defaults:
+    The filter set is the one selected by the MeSH evaluation recorded in the
+    generator README ("Quirks" section on MeSH), not the module's looser
+    defaults:
 
     * kinds ``{TopicalDescriptor, SCR_Disease, SCR_Protocol, SCR_Anatomy}`` -
       drops the 611k ``SCR_Chemical`` and 92k ``SCR_Organism`` labels and the
@@ -2354,7 +2355,7 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             "MeSH carries its own NLM redistribution obligations (attribution + "
             "a frozen-snapshot disclosure) and adds ~14.6k head words. Use the "
             "YEAR-SPECIFIC URL - the year-agnostic path is stale. See "
-            "mesh_source.py and /workspace/scratch_mesh/MESH_REPORT.md."
+            "mesh_source.py and the MeSH section of the generator README."
         ),
     )
     parser.add_argument(

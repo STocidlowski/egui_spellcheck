@@ -59,7 +59,7 @@ is bumped for this crate's own fixes and features within that egui line.
   with U+2019 is recognised. 236 curated clinical abbreviations
   (DKA/CBC/NPO/PRN/TID/HCV/NICU/G6P…) are now accepted, and all 14 known typo
   strings that had leaked into the previous dictionary are rejected again.
-- **`medical.aff` grew from 1,061 to 3,238 bytes** to declare the affix flags the
+- **`medical.aff` grew from 1,061 to 3,387 bytes** to declare the affix flags the
   regenerated `.dic` uses (`E G I M S U X`, where the old `.aff` declared only
   `M S`). The two files must be updated together; a new `.dic` against the old
   `.aff` silently loses every derived form. A test now catches that pairing.
