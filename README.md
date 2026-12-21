@@ -14,7 +14,7 @@ This project began as a widget for a few personal medical projects, hence the
 medical terminology and grammar hints.
 
 Screenshot in action (/examples/spellcheck_demo.rs)
-![Screenshot of program](/examples/screenshot.jpg)
+![Screenshot of program](/examples/screenshot.png)
 
 
 ## Example

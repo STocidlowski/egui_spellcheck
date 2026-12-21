@@ -34,21 +34,16 @@ impl eframe::App for SpellcheckDemo {
             ui.heading("egui_spellcheck");
             ui.label("Edit the sample note, then right-click an underlined word for suggestions.");
 
-            #[cfg(feature = "medical-en")]
-            ui.small("Medical terminology is enabled for this build.");
-            #[cfg(not(feature = "medical-en"))]
-            ui.small(
-                "Medical terminology is disabled. Run with `--features medical-en` to enable it.",
-            );
-
-            ui.add_space(12.0);
+            ui.separator();
+            ui.weak("Example 'SpellCheckTextEdit::singleline':");
             SpellCheckTextEdit::singleline(&mut self.title)
                 .hint_text("Note title")
                 .desired_width(f32::INFINITY)
                 .id_salt("demo-title")
                 .show(ui);
 
-            ui.add_space(8.0);
+            ui.separator();
+            ui.weak("Example 'SpellCheckTextEdit::multiline':");
             SpellCheckTextEdit::multiline(&mut self.note)
                 .hint_text("Write a note")
                 .desired_width(f32::INFINITY)
@@ -56,10 +51,21 @@ impl eframe::App for SpellcheckDemo {
                 .id_salt("demo-note")
                 .show(ui);
 
-            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(12.0);
+
             if ui.button("Restore sample text").clicked() {
                 *self = Self::default();
             }
+
+            ui.add_space(12.0);
+
+            #[cfg(feature = "medical-en")]
+            ui.small("Medical terminology is enabled for this build.");
+            #[cfg(not(feature = "medical-en"))]
+            ui.small(
+                "Medical terminology is disabled. Run with `--features medical-en` to enable it.",
+            );
         });
     }
 }
