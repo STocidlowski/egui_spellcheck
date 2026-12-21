@@ -14,18 +14,18 @@ is bumped for this crate's own fixes and features within that egui line.
 
 - **`medical-en` and `fast-suggest` are now enabled by default**, alongside the
   existing default `grammar`. Measured cost of the change, on the demo example
-  (release, unstripped): `medical-en` adds 288,616 bytes, measured `grammar` →
+  (release, unstripped): `medical-en` adds 316,928 bytes, measured `grammar` →
   `grammar+medical-en`, and the full default feature set takes the binary from
-  25,348,216 to 25,732,936 bytes — 24.17 MiB to 24.54 MiB, +1.5%. The benefit is
-  much larger: the medical suggestion path goes from 763.9 ms to 4.4 ms per pass
-  over the 48-word benchmark corpus (~172x), with top-8 recall unchanged within
-  noise (99.0% vs 99.1% over 800 typos). Opt out with `default-features = false`.
+  22,433,280 to 22,829,056 bytes — 21.39 MiB to 21.77 MiB, +1.8%. The benefit is
+  much larger: the medical suggestion path goes from 984.3 ms to 5.6 ms per pass
+  over the 48-word benchmark corpus (~176x), with top-8 recall unchanged
+  (98.9% vs 98.9% over 800 typos). Opt out with `default-features = false`.
 - **Suggestion latency.** `suggest` no longer runs spellbook's O(N) ngram
   fallback. The new `fast-suggest` feature keeps spellbook's affix-aware edit
   pass and replaces only the fallback with a precomputed SymSpell delete index
   over the medical vocabulary, consulted solely when the edit pass finds nothing
   (`src/spell_check/fast_suggest.rs`). `prewarm()` now builds that index, so its
-  ~136 ms cost is paid at startup rather than on the first right-click that needs
+  ~136 ms cost (measured on the intermediate 27,756-entry build) is paid at startup rather than on the first right-click that needs
   a fallback.
 - **Suggestions now run off the UI thread too.** The right-click suggestion
   lookup — tens of milliseconds typically, over a second for long words — used to
@@ -47,13 +47,45 @@ is bumped for this crate's own fixes and features within that egui line.
   rather than flagging a dose. Digit-qualified abbreviations whose letters are
   known (`CD3`, `L2`, `B12`) are accepted; without that rule the digit change
   flagged 6.8% more tokens on a 60k-line clinical corpus instead of 0.4%.
-- **`medical.dic` regenerated from UMLS 2026AA: 25,703 → 27,756 entries.**
-  Against the real engine, the flagged-token rate on 30,815 distinct in-sample
-  clinical tokens fell from 6.19% to 2.33% (−62.4%). The regeneration adds
+- **`medical.dic` regenerated: 25,703 → 30,257 entries, from sources cleared
+  for redistribution.** This happened in two steps, and the figures below say
+  which step they were measured on.
+
+  *Sources (final, shipped build).* RxNorm and HPO are read from UMLS 2026AA,
+  where both are restriction level 0. **ICD-10-CM is no longer read from UMLS**,
+  whose copy carries Category 4 (US) / 3 (non-US) restrictions and was in the
+  generator's default source list up to and including 0.36.3; it now comes directly from the CDC/NCHS
+  FY2027 release through the generator's `--icd10cm-source`, which was a
+  rejected placeholder until now. The swap is nearly lossless: of the headwords
+  the UMLS-sourced build had, the shipped build lacks fourteen: four real words
+  (`aspergilloma`, `malunion`, `pneumonias`, `verruga`) and ten ICD code or junk
+  tokens (`i10`, `j40`, `exclude1` and the like) that should never have been
+  entries. The
+  generator now reads the release's `MRSAB.RRF` and **refuses to build** if any
+  included UMLS source is not level 0, so a restricted source cannot slip into
+  a published dictionary again.
+
+  *Discontinued brands (final build).* RxNorm marks a brand obsolete when the
+  product leaves the market, and the generator used to drop all of them, though
+  clinicians go on writing `Vioxx` and `Seldane` for years. They are now kept,
+  **except** those one edit away from a word that is already accepted: RxNorm's
+  obsolete brands include `Azinthromycin`, `Ciproflaxacin`, `Citalopraam` and
+  `Capropril`, and accepting those would stop the misspelling of the real drug
+  from being flagged. Of 3,707 words that come only from obsolete brands
+  (hyphen parts included, since those are what the tokenizer looks up), 799
+  were screened out and the rest kept; this is where most of the growth from
+  27,756 to 30,257 comes from. The screen costs some real names (`Bextra` is
+  one edit from `extra`); `--near-miss-report` lists them for review.
+
+  *Measured on the intermediate 27,756-entry build of 2026-12-08 (same
+  generator rules, ICD-10-CM still from UMLS, no obsolete brands), and not
+  re-measured on the final build because the clinical corpus used is no longer
+  available.* Against the real engine, the flagged-token rate on 30,815 distinct
+  in-sample clinical tokens fell from 6.19% to 2.33% (−62.4%). The regeneration adds
   hyphen sub-parts as standalone headwords (1,274 previously unreachable
   hyphenated headwords — the engine only ever sees `Cheyne` and `Stokes`, never
   `Cheyne-Stokes`), lowercase twins for capitalised headwords, digit-bearing
-  headwords (914), and curly-apostrophe handling via `ICONV` so `Tourette's`
+  headwords (914; 947 in the final build), and curly-apostrophe handling via `ICONV` so `Tourette's`
   with U+2019 is recognised. Title-case head words with no lower-case twin fell
   from 10,011 to 105: all 105 survivors are two characters, and 90 of them carry
   a digit (`A1`/`B12`-class vitamin, coagulation and complement factors), which
@@ -69,11 +101,26 @@ is bumped for this crate's own fixes and features within that egui line.
   regenerated `.dic` uses (`E G I M S U X`, where the old `.aff` declared only
   `M S`). The two files must be updated together; a new `.dic` against the old
   `.aff` silently loses every derived form. A test now catches that pairing.
-- **The published `.crate` grows by 7 files, it does not shrink.**
-  `cargo package --list` reports 23 files on `master` and 30 here: five
-  `benches/`, `src/spell_check/fast_suggest.rs`, and `.gitattributes`. The
-  `exclude` list keeps 11 measurement-only examples out; without it this branch
-  would publish 41.
+- **The published `.crate` grows by 9 files, it does not shrink.**
+  `cargo package --list` reports 23 files for 0.36.3 and 32 here: five
+  `benches/`, `src/spell_check/fast_suggest.rs`, `.gitattributes`, `clippy.toml`
+  and `rustfmt.toml`. The `exclude` list keeps 11 measurement-only examples out;
+  without it this release would publish 43.
+
+- **No declared minimum Rust version.** `rust-version` was removed from
+  `Cargo.toml` (0.36.2 had set it to 1.95), so Cargo no longer refuses older
+  toolchains up front. The crate is developed and tested on current stable.
+- **Stricter lint and format configuration.** The crate now builds clean under
+  clippy's `pedantic` and `nursery` groups plus a set of panic-avoidance lints
+  (`unwrap_used`, `expect_used`, `indexing_slicing`, `string_slice`,
+  `arithmetic_side_effects`, `as_conversions`), configured in `Cargo.toml` and
+  `clippy.toml`, and is formatted with the nightly options in `rustfmt.toml`.
+  Library code that could previously panic on a poisoned lock or a failed
+  worker-thread spawn now degrades instead: a poisoned lock is recovered, and
+  if a worker thread cannot be started the check simply does not run
+  (suggestions fall back to an inline lookup), with a `log::warn!` as the only
+  trace. Applying a context-menu replacement to a byte range that is no longer
+  valid now leaves the text unchanged rather than panicking.
 
 ### Added
 
@@ -152,8 +199,14 @@ is bumped for this crate's own fixes and features within that egui line.
   repository, so the default run logged one line and silently skipped
   de-duplication against `en_US`, producing a 37% larger dictionary. It now
   fails fast, before any UMLS streaming.
-- **`--icd10cm-source` was accepted and ignored.** The flag was a placeholder;
-  it now errors with "not implemented" instead of pretending to work.
+- **`--icd10cm-source` was accepted and ignored.** The flag was a placeholder
+  that did nothing while looking like it had settled the ICD-10-CM licensing
+  question. It is now implemented (see the dictionary entry above).
+- **The library's own tests did not compile in release mode.** A test helper
+  was gated on `debug_assertions` as well as `test`, so `cargo test --release`
+  and plain `cargo bench` (which builds the library's tests) failed with
+  "cannot find function `misspelled_spans`". This predates 0.36.3. The gate is
+  removed.
 - **The wasm suggestion cache recomputed on every frame.** The `wasm32` inline
   path gated on "is the suggestion list empty" rather than on the `computed`
   flag its native counterpart uses, so any word with genuinely no suggestions

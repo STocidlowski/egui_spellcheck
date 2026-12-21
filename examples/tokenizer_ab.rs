@@ -14,10 +14,35 @@
 //!
 //! Each variant is also run with the cross-dictionary hyphen-parts fallback
 //! enabled/disabled, because that fallback only matters for the hyphen variants.
+#![expect(clippy::print_stdout, reason = "a measurement tool: its report is the stdout output")]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a one-off measurement tool should abort loudly on a missing corpus or bad dictionary"
+)]
+#![expect(
+    clippy::string_slice,
+    reason = "slice bounds come from `char_indices`, `len_utf8` and ASCII-digit counts, so they are always char boundaries"
+)]
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    reason = "byte offsets within a line and counts bounded by the corpus size, converted to signed deltas and float percentages for display"
+)]
+#![expect(
+    clippy::too_many_lines,
+    reason = "a linear measurement script; most of `main` is the variant table"
+)]
 
-use std::collections::HashMap;
-use std::io::BufRead as _;
-use std::io::BufReader;
+use std::{
+    collections::HashMap,
+    io::{
+        BufRead as _,
+        BufReader,
+    },
+};
 
 #[path = "../benches/common/mod.rs"]
 mod common;
@@ -34,20 +59,18 @@ struct Variant {
 const ORDINALS: [&str; 4] = ["th", "st", "nd", "rd"];
 
 fn tokenize(text: &str, v: Variant) -> Vec<String> {
-    let is_wc = |c: char| {
-        c.is_alphabetic() || c == '\'' || c == '\u{2019}' || (v.digits && c.is_ascii_digit())
-    };
+    let is_wc = |c: char| c.is_alphabetic() || c == '\'' || c == '\u{2019}' || (v.digits && c.is_ascii_digit());
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
     let flush = |s: usize, e: usize, out: &mut Vec<String>| {
         let word = &text[s..e];
         let trim = |c: char| c == '\'' || c == '\u{2019}' || (v.hyphen && c == '-');
         let mut trimmed = word.trim_matches(trim);
-        if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_alphabetic()) {
+        if trimmed.is_empty() || !trimmed.chars().any(char::is_alphabetic) {
             return;
         }
         if v.digits {
-            let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+            let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
             if digits > 0 {
                 let rest = &trimmed[digits..];
                 let ordinal = ORDINALS
@@ -58,8 +81,8 @@ fn tokenize(text: &str, v: Variant) -> Vec<String> {
                 }
             }
         }
-        if !trimmed.is_empty() && trimmed.chars().any(|c| c.is_alphabetic()) {
-            out.push(trimmed.to_string());
+        if !trimmed.is_empty() && trimmed.chars().any(char::is_alphabetic) {
+            out.push(trimmed.to_owned());
         }
     };
     for (i, ch) in text.char_indices() {
@@ -84,9 +107,7 @@ fn tokenize(text: &str, v: Variant) -> Vec<String> {
 }
 
 fn main() {
-    let path = std::env::args()
-        .nth(1)
-        .expect("usage: tokenizer_ab <corpus-file>");
+    let path = std::env::args().nth(1).expect("usage: tokenizer_ab <corpus-file>");
     let file = std::fs::File::open(&path).expect("cannot open corpus");
     let reader = BufReader::new(file);
     let corpus: Vec<String> = reader.lines().map(|l| l.unwrap()).collect();
@@ -111,7 +132,7 @@ fn main() {
         if letters_fallback && w.chars().any(|c| c.is_ascii_digit()) {
             let letters: String = w.chars().filter(|c| !c.is_ascii_digit()).collect();
             if !letters.is_empty()
-                && letters.chars().all(|c| c.is_alphabetic())
+                && letters.chars().all(char::is_alphabetic)
                 && (en.check(&letters) || med.check(&letters))
             {
                 return true;
@@ -196,22 +217,18 @@ fn main() {
     ];
 
     let mut base_count = 0usize;
-    println!(
-        "{:<34} {:>10} {:>10} {:>12}",
-        "variant", "flagged", "delta", "delta%"
-    );
+    println!("{:<34} {:>10} {:>10} {:>12}", "variant", "flagged", "delta", "delta%");
     for (name, v, letters_fb) in variants {
         let mut memo: HashMap<String, bool> = HashMap::new();
         let mut flagged = 0usize;
         for line in &corpus {
             for t in tokenize(line, v) {
-                let ok = match memo.get(&t) {
-                    Some(&k) => k,
-                    None => {
-                        let k = known(&t, v.parts_fallback, letters_fb);
-                        memo.insert(t, k);
-                        k
-                    }
+                let ok = if let Some(&k) = memo.get(&t) {
+                    k
+                } else {
+                    let k = known(&t, v.parts_fallback, letters_fb);
+                    memo.insert(t, k);
+                    k
                 };
                 if !ok {
                     flagged += 1;

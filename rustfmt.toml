@@ -1,0 +1,21 @@
+edition = "2024"
+style_edition = "2024"
+newline_style = "Unix"
+
+# --- Width Settings ---
+max_width = 120
+use_field_init_shorthand = true
+
+# NIGHTLY ONLY OPTIONS. Optional for now..:
+# use: `cargo +nightly fmt`
+imports_granularity = "Crate"
+imports_layout = "Vertical"
+comment_width = 100
+wrap_comments = true
+format_code_in_doc_comments = true
+normalize_doc_attributes = true
+reorder_impl_items = true
+blank_lines_upper_bound = 2 # Default = 1, no big empty spaces
+
+
+

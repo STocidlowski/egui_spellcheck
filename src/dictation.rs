@@ -1,7 +1,13 @@
 //! Optional hold-to-dictate chrome. Capture and networking belong to the host.
 
 use crate::SpellCheckTextEdit;
-use egui::{Response, Sense, Ui, Vec2, text_edit::TextEditOutput};
+use egui::{
+    Response,
+    Sense,
+    Ui,
+    Vec2,
+    text_edit::TextEditOutput,
+};
 
 /// The host's current state for this field's microphone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -69,30 +75,31 @@ pub struct DictationTextEdit<'t, 'c> {
 impl<'t> SpellCheckTextEdit<'t> {
     /// Add an optional hold-to-dictate control without coupling the editor to an audio engine.
     /// The default `show` and `Widget` APIs keep their existing appearance and behavior.
-    pub fn with_dictation(self, control: DictationControl<'_>) -> DictationTextEdit<'t, '_> {
-        DictationTextEdit {
-            editor: self,
-            control,
-        }
+    pub const fn with_dictation(self, control: DictationControl<'_>) -> DictationTextEdit<'t, '_> {
+        DictationTextEdit { editor: self, control }
     }
 }
 
 impl DictationTextEdit<'_, '_> {
     /// Draw the field and microphone, returning start/release/cancel intents to the host.
     /// Hosts must also cancel their hold if this editor disappears from the UI.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one immediate-mode frame of the editor plus its microphone; splitting it would \
+                  scatter the shared response state across helpers"
+    )]
     pub fn show(self, ui: &mut Ui) -> DictationTextEditOutput {
         let control = self.control;
         let available = (ui.available_width() - 28.0 - ui.spacing().item_spacing.x).max(1.0);
         let width = self
             .editor
             .desired_width_hint()
-            .unwrap_or(ui.spacing().text_edit_width)
+            .unwrap_or_else(|| ui.spacing().text_edit_width)
             .min(available)
             .max(1.0);
         ui.horizontal_top(|ui| {
             let mut editor = self.editor.desired_width(width).show(ui);
-            let (rect, mut microphone) =
-                ui.allocate_exact_size(Vec2::new(28.0, 24.0), Sense::click_and_drag());
+            let (rect, mut microphone) = ui.allocate_exact_size(Vec2::new(28.0, 24.0), Sense::click_and_drag());
             let held_id = editor.response.id.with("dictation-held");
             let frame = ui.ctx().cumulative_frame_nr();
             let (mut held, last_frame, mut keyboard_hold) = ui
@@ -122,8 +129,7 @@ impl DictationTextEdit<'_, '_> {
             } else if held && released {
                 held = false;
                 intent = Some(DictationIntent::Finish);
-            } else if !held && pressed && control.enabled && control.state == DictationUiState::Idle
-            {
+            } else if !held && pressed && control.enabled && control.state == DictationUiState::Idle {
                 held = true;
                 keyboard_hold = space_pressed;
                 intent = Some(DictationIntent::Start);
@@ -134,11 +140,7 @@ impl DictationTextEdit<'_, '_> {
             }
             ui.data_mut(|data| data.insert_temp(held_id, (held, frame, keyboard_hold)));
             microphone.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::WidgetType::Button,
-                    control.enabled,
-                    "Hold to dictate",
-                )
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, control.enabled, "Hold to dictate")
             });
             let active = held || control.state != DictationUiState::Idle;
             if active
@@ -160,20 +162,13 @@ impl DictationTextEdit<'_, '_> {
                 }
                 let center = rect.center();
                 let stroke = egui::Stroke::new(1.5, color);
-                if matches!(
-                    control.state,
-                    DictationUiState::Starting | DictationUiState::Processing
-                ) {
+                if matches!(control.state, DictationUiState::Starting | DictationUiState::Processing) {
                     for offset in [-5.0, 0.0, 5.0] {
-                        ui.painter()
-                            .circle_filled(center + egui::vec2(offset, 0.0), 1.5, color);
+                        ui.painter().circle_filled(center + egui::vec2(offset, 0.0), 1.5, color);
                     }
                 } else {
                     ui.painter().rect_filled(
-                        egui::Rect::from_center_size(
-                            center + egui::vec2(0.0, -3.0),
-                            egui::vec2(6.0, 10.0),
-                        ),
+                        egui::Rect::from_center_size(center + egui::vec2(0.0, -3.0), egui::vec2(6.0, 10.0)),
                         3.0,
                         color,
                     );
@@ -187,10 +182,8 @@ impl DictationTextEdit<'_, '_> {
                         ],
                         stroke,
                     );
-                    ui.painter().line_segment(
-                        [center + egui::vec2(0.0, 5.0), center + egui::vec2(0.0, 8.0)],
-                        stroke,
-                    );
+                    ui.painter()
+                        .line_segment([center + egui::vec2(0.0, 5.0), center + egui::vec2(0.0, 8.0)], stroke);
                 }
             }
             microphone = microphone.on_hover_text(if control.enabled {
@@ -223,10 +216,7 @@ mod tests {
         let mut result = None;
         let mut full = ctx.run_ui(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(400.0, 200.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))),
                 events,
                 focused,
                 ..Default::default()
@@ -253,7 +243,7 @@ mod tests {
                 pos,
                 button: egui::PointerButton::Primary,
                 pressed,
-                modifiers: Default::default(),
+                modifiers: egui::Modifiers::default(),
             },
         ]
     }
@@ -265,24 +255,16 @@ mod tests {
         let mut controlled = plain.clone();
         let mut full = ctx.run_ui(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(500.0, 300.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 300.0))),
                 ..Default::default()
             },
             |ui| {
-                let plain = SpellCheckTextEdit::singleline(&mut plain)
-                    .desired_width(120.0)
-                    .show(ui);
+                let plain = SpellCheckTextEdit::singleline(&mut plain).desired_width(120.0).show(ui);
                 let controlled = SpellCheckTextEdit::singleline(&mut controlled)
                     .desired_width(120.0)
                     .with_dictation(DictationControl::default())
                     .show(ui);
-                assert_eq!(
-                    plain.response.rect.width(),
-                    controlled.editor.response.rect.width()
-                );
+                assert_eq!(plain.response.rect.width(), controlled.editor.response.rect.width());
             },
         );
         full.textures_delta.clear();
@@ -293,23 +275,10 @@ mod tests {
         let ctx = egui::Context::default();
         let mut text = "café µg".to_owned();
         let idle = frame(&ctx, &mut text, Vec::new(), true);
-        let pressed = frame(
-            &ctx,
-            &mut text,
-            pointer(idle.microphone.rect.center(), true),
-            true,
-        );
+        let pressed = frame(&ctx, &mut text, pointer(idle.microphone.rect.center(), true), true);
         assert_eq!(pressed.intent, Some(DictationIntent::Start));
-        assert_eq!(
-            idle.editor.response.rect.size(),
-            pressed.editor.response.rect.size()
-        );
-        let released = frame(
-            &ctx,
-            &mut text,
-            pointer(egui::pos2(2.0, 150.0), false),
-            true,
-        );
+        assert_eq!(idle.editor.response.rect.size(), pressed.editor.response.rect.size());
+        let released = frame(&ctx, &mut text, pointer(egui::pos2(2.0, 150.0), false), true);
         assert_eq!(released.intent, Some(DictationIntent::Finish));
         assert_eq!(frame(&ctx, &mut text, Vec::new(), true).intent, None);
         assert_eq!(text, "café µg");
@@ -320,19 +289,13 @@ mod tests {
         let ctx = egui::Context::default();
         let mut text = "café µg".to_owned();
         let initial = frame(&ctx, &mut text, Vec::new(), true);
-        let range =
-            egui::text::CCursorRange::two(egui::text::CCursor::new(1), egui::text::CCursor::new(5));
+        let range = egui::text::CCursorRange::two(egui::text::CCursor::new(1), egui::text::CCursor::new(5));
         let mut state = initial.editor.state;
         state.cursor.set_char_range(Some(range));
         state.store(&ctx, initial.editor.response.id);
         ctx.memory_mut(|memory| memory.request_focus(initial.editor.response.id));
         let idle = frame(&ctx, &mut text, Vec::new(), true);
-        let pressed = frame(
-            &ctx,
-            &mut text,
-            pointer(idle.microphone.rect.center(), true),
-            true,
-        );
+        let pressed = frame(&ctx, &mut text, pointer(idle.microphone.rect.center(), true), true);
         assert_eq!(pressed.intent, Some(DictationIntent::Start));
         assert_eq!(
             pressed.editor.cursor_range.unwrap().as_sorted_char_range(),
@@ -347,12 +310,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut text = String::new();
         let idle = frame(&ctx, &mut text, Vec::new(), true);
-        let pressed = frame(
-            &ctx,
-            &mut text,
-            pointer(idle.microphone.rect.center(), true),
-            true,
-        );
+        let pressed = frame(&ctx, &mut text, pointer(idle.microphone.rect.center(), true), true);
         assert_eq!(pressed.intent, Some(DictationIntent::Start));
         let mut hidden = ctx.run_ui(
             egui::RawInput {
@@ -368,12 +326,7 @@ mod tests {
             vec![egui::Event::PointerMoved(idle.microphone.rect.center())],
             true,
         );
-        let pressed_again = frame(
-            &ctx,
-            &mut text,
-            pointer(shown.microphone.rect.center(), true),
-            true,
-        );
+        let pressed_again = frame(&ctx, &mut text, pointer(shown.microphone.rect.center(), true), true);
         assert_eq!(pressed_again.intent, Some(DictationIntent::Start));
     }
 
@@ -383,13 +336,7 @@ mod tests {
         let mut text = String::new();
         let idle = frame(&ctx, &mut text, Vec::new(), true);
         assert_eq!(
-            frame(
-                &ctx,
-                &mut text,
-                pointer(idle.microphone.rect.center(), true),
-                true
-            )
-            .intent,
+            frame(&ctx, &mut text, pointer(idle.microphone.rect.center(), true), true).intent,
             Some(DictationIntent::Start)
         );
         assert_eq!(

@@ -16,23 +16,50 @@
 //!
 //! ## Reading the output
 //!
-//! * `check/*` — `Dictionary::check`, the per-word lookup the debounced
-//!   background pass runs over the whole buffer. Expected: microseconds.
-//! * `suggest/*` — `Dictionary::suggest`, the context-menu path. Expected:
-//!   *hundreds of milliseconds*, because spellbook's ngram fallback does a full
-//!   O(N) wordlist scan plus affix expansion of the top 100 stems
-//!   (`spellbook/src/suggester/ngram.rs:82`).
-//! * `load/*` — one-time `Dictionary::new` parse cost. This is what `prewarm()`
-//!   hides from the first frame; on WASM (no worker thread) it is paid inline.
-//! * `memory/*` — resident-set-size deltas. Printed, not benchmarked, since a
-//!   single sample is not a timing quantity.
+//! * `check/*` — `Dictionary::check`, the per-word lookup the debounced background pass runs over
+//!   the whole buffer. Expected: microseconds.
+//! * `suggest/*` — `Dictionary::suggest`, the context-menu path. Expected: *hundreds of
+//!   milliseconds*, because spellbook's ngram fallback does a full O(N) wordlist scan plus affix
+//!   expansion of the top 100 stems (`spellbook/src/suggester/ngram.rs:82`).
+//! * `load/*` — one-time `Dictionary::new` parse cost. This is what `prewarm()` hides from the
+//!   first frame; on WASM (no worker thread) it is paid inline.
+//! * `memory/*` — resident-set-size deltas. Printed, not benchmarked, since a single sample is not
+//!   a timing quantity.
+#![expect(
+    clippy::unwrap_used,
+    reason = "benchmark harness: a dictionary that fails to load or an unreadable RSS should abort the run loudly"
+)]
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "benchmark harness: hit counters and RSS deltas over small, known inputs; the timed loops are kept exactly as measured"
+)]
+#![expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "benchmark report: KiB counts converted to f64 for display; precision loss is irrelevant at these magnitudes"
+)]
+#![expect(
+    clippy::print_stdout,
+    reason = "benchmark report: the RSS figures are printed for the reader"
+)]
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{
+    Criterion,
+    criterion_group,
+    criterion_main,
+};
 use spellbook::Dictionary;
 use std::hint::black_box;
 
 mod common;
-use common::{BUCKETS, Sample, TYPO_CLASSES, assert_dictionaries_sane, build_corpus, dic_words};
+use common::{
+    BUCKETS,
+    Sample,
+    TYPO_CLASSES,
+    assert_dictionaries_sane,
+    build_corpus,
+    dic_words,
+};
 
 /// The merged suggestion path used by the context menu: base dictionary first,
 /// then the medical list, de-duplicated. This mirrors `CheckContext::suggestions`
@@ -62,18 +89,10 @@ fn bench_load(c: &mut Criterion) {
     group.sample_size(10);
 
     group.bench_function("dictionary_new/en_US", |b| {
-        b.iter(|| {
-            Dictionary::new(black_box(common::EN_US_AFF), black_box(common::EN_US_DIC)).unwrap()
-        })
+        b.iter(|| Dictionary::new(black_box(common::EN_US_AFF), black_box(common::EN_US_DIC)).unwrap());
     });
     group.bench_function("dictionary_new/medical", |b| {
-        b.iter(|| {
-            Dictionary::new(
-                black_box(common::MEDICAL_AFF),
-                black_box(common::MEDICAL_DIC),
-            )
-            .unwrap()
-        })
+        b.iter(|| Dictionary::new(black_box(common::MEDICAL_AFF), black_box(common::MEDICAL_DIC)).unwrap());
     });
 
     // Resident-size delta of holding the dictionaries. Measured outside
@@ -127,10 +146,10 @@ fn bench_check(c: &mut Criterion) {
             b.iter(|| {
                 let mut hits = 0usize;
                 for w in &words {
-                    hits += base.check(black_box(w)) as usize;
+                    hits += usize::from(base.check(black_box(w)));
                 }
                 black_box(hits)
-            })
+            });
         });
     }
 
@@ -148,10 +167,10 @@ fn bench_check(c: &mut Criterion) {
             b.iter(|| {
                 let mut hits = 0usize;
                 for w in &words {
-                    hits += medical.check(black_box(w)) as usize;
+                    hits += usize::from(medical.check(black_box(w)));
                 }
                 black_box(hits)
-            })
+            });
         });
     }
 
@@ -167,7 +186,7 @@ fn bench_check(c: &mut Criterion) {
                 }
             }
             black_box(hits)
-        })
+        });
     });
 
     // A whole clinical note, end to end: tokenize + check every word. This is
@@ -188,20 +207,20 @@ fn bench_check(c: &mut Criterion) {
                 }
             }
             black_box(hits)
-        })
+        });
     });
     group.finish();
 }
 
 fn bench_suggest(c: &mut Criterion) {
+    // One sample per (bucket, class) cell. suggest is ~10^5 times slower than
+    // check, so a *tiny* sample count is not a compromise — it is arithmetic.
+    const PER_CELL: usize = 3;
     let base = Dictionary::new(common::EN_US_AFF, common::EN_US_DIC).unwrap();
     let medical = Dictionary::new(common::MEDICAL_AFF, common::MEDICAL_DIC).unwrap();
     let en_words = dic_words(common::EN_US_DIC);
     let med_words = dic_words(common::MEDICAL_DIC);
 
-    // One sample per (bucket, class) cell. suggest is ~10^5 times slower than
-    // check, so a *tiny* sample count is not a compromise — it is arithmetic.
-    const PER_CELL: usize = 3;
     let en_corpus = build_corpus(&en_words, PER_CELL, 0xD4);
     let med_corpus = build_corpus(&med_words, PER_CELL, 0xE5);
 
@@ -228,7 +247,7 @@ fn bench_suggest(c: &mut Criterion) {
                     base.suggest(black_box(w), &mut out);
                 }
                 black_box(out.len())
-            })
+            });
         });
     }
 
@@ -249,7 +268,7 @@ fn bench_suggest(c: &mut Criterion) {
                     medical.suggest(black_box(w), &mut out);
                 }
                 black_box(out.len())
-            })
+            });
         });
     }
 
@@ -264,7 +283,7 @@ fn bench_suggest(c: &mut Criterion) {
                 total += merged_suggest(&base, Some(&medical), &s.typo).len();
             }
             black_box(total / merged.len().max(1))
-        })
+        });
     });
 
     // Per-typo-class breakdown on the base dictionary. Transposition is the
@@ -287,7 +306,7 @@ fn bench_suggest(c: &mut Criterion) {
                     base.suggest(black_box(w), &mut out);
                 }
                 black_box(out.len())
-            })
+            });
         });
     }
     group.finish();

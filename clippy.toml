@@ -1,0 +1,46 @@
+# Clippy configuration
+#
+# The lint *levels* live in `[lints.clippy]` in Cargo.toml; this file
+# tunes the behavior of individual lints.
+
+# The panic-avoidance lints (`unwrap_used`, `expect_used`, `panic`,
+# `indexing_slicing`) exist to keep a panic out of the running EMR, where it
+# would take down a clinician's session mid-chart. That reasoning does not
+# apply to test code: panicking *is* how a test reports failure, and forcing
+# `unwrap()` out of an assertion only makes the test harder to read and its
+# failure output worse.
+#
+# These four settings scope the deny to non-test code, which is where it earns
+# its keep.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+
+# `arithmetic_side_effects` exists to catch integer overflow and divide-by-zero.
+# egui's geometry types are float vectors and points: their `+`/`-`/`*` impls
+# saturate to infinity rather than panicking, so the lint has nothing to say
+# about them and only obscures the sites where it does. Listing them here is
+# clippy's own mechanism for that, and is far better than an `#[expect]` on
+# every layout expression.
+arithmetic-side-effects-allowed = [
+    "emath::Pos2",
+    "emath::Vec2",
+    "emath::Rect",
+    "egui::Pos2",
+    "egui::Vec2",
+    "egui::Rect",
+]
+
+# `doc_markdown` asks for backticks around anything that looks like an
+# identifier. These are product, vocabulary and project names that appear in
+# prose (the README is the crate-level documentation), not code, and wrapping
+# them in backticks would make the prose worse. `".."` keeps clippy's defaults.
+doc-valid-idents = [
+    "..",
+    "egui_spellcheck",
+    "SymSpell",
+    "WordNet",
+    "RxNorm",
+    "MedDRA",
+]

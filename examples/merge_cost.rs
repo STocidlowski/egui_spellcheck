@@ -5,15 +5,34 @@
 //! Two things are measured separately:
 //! 1. the dedup step alone, on synthetic lists of realistic and inflated sizes;
 //! 2. the whole merged `suggest`, to show what fraction the dedup actually is.
+#![expect(clippy::print_stdout, reason = "a measurement tool: its report is the stdout output")]
+#![expect(
+    clippy::unwrap_used,
+    reason = "a one-off measurement tool should abort loudly if a bundled dictionary fails to parse"
+)]
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "small synthetic list sizes, checksums and counts converted to and from floats for ratios and averages"
+)]
 
 use spellbook::Dictionary;
-use std::collections::HashSet;
-use std::hint::black_box;
-use std::time::Instant;
+use std::{
+    collections::HashSet,
+    hint::black_box,
+    time::Instant,
+};
 
 #[path = "../benches/common/mod.rs"]
 mod common;
-use common::{assert_dictionaries_sane, build_corpus, dic_words};
+use common::{
+    assert_dictionaries_sane,
+    build_corpus,
+    dic_words,
+};
 
 /// Current implementation: linear scan per candidate.
 fn merge_vec_contains(base: &[String], extra: &[String]) -> Vec<String> {
@@ -59,14 +78,14 @@ fn bench_merge(len_base: usize, len_extra: usize, dup_rate: f64) {
     for _ in 0..iters {
         acc += merge_vec_contains(black_box(&base), black_box(&extra)).len();
     }
-    let v = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    let v = t.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
 
     let t = Instant::now();
     let mut acc2 = 0usize;
     for _ in 0..iters {
         acc2 += merge_hashset(black_box(&base), black_box(&extra)).len();
     }
-    let h = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    let h = t.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
 
     println!(
         "  base={len_base:<5} extra={len_extra:<5} dup={:<4}  vec={:>9.3} µs  hashset={:>9.3} µs  speedup={:>5.2}x  (checksum {})",
@@ -110,10 +129,7 @@ fn main() {
     }
     let mean = |v: &[usize]| v.iter().sum::<usize>() as f64 / v.len().max(1) as f64;
     let max_of = |v: &[usize]| *v.iter().max().unwrap_or(&0);
-    println!(
-        "\n=== real suggestion-list sizes (n={}) ===",
-        base_lens.len()
-    );
+    println!("\n=== real suggestion-list sizes (n={}) ===", base_lens.len());
     println!(
         "  base: mean={:.1} max={}   medical: mean={:.1} max={}   merged: mean={:.1} max={}",
         mean(&base_lens),
@@ -133,10 +149,10 @@ fn main() {
         med.suggest(&s.typo, &mut b);
         let t = Instant::now();
         black_box(merge_vec_contains(&a, &b));
-        cur += t.elapsed().as_secs_f64() * 1e6;
+        cur = t.elapsed().as_secs_f64().mul_add(1e6, cur);
         let t = Instant::now();
         black_box(merge_hashset(&a, &b));
-        new += t.elapsed().as_secs_f64() * 1e6;
+        new = t.elapsed().as_secs_f64().mul_add(1e6, new);
         n += 1;
     }
     println!(

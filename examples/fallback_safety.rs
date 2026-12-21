@@ -1,21 +1,32 @@
 //! Safety check for the hybrid fallback: when spellbook's edit pass finds
-//! nothing for an *ordinary English* typo, does a medical-only SymSpell index
+//! nothing for an *ordinary English* typo, does a medical-only `SymSpell` index
 //! answer with a drug name?
 //!
 //! This is the failure mode that would make a medical-only index unsafe: the
 //! fallback fires precisely on the words the cheap path could not resolve, so any
 //! garbage it emits is garbage the user would actually be offered.
+#![expect(clippy::print_stdout, reason = "a measurement tool: its report is the stdout output")]
+#![expect(
+    clippy::unwrap_used,
+    reason = "a one-off measurement tool should abort loudly if a bundled dictionary fails to parse"
+)]
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "counters bounded by the corpus size, far below usize::MAX"
+)]
 
 use spellbook::Dictionary;
 
 #[path = "../benches/common/mod.rs"]
 mod common;
-use common::{Sample, build_corpus, dic_words};
+use common::{
+    Sample,
+    build_corpus,
+    dic_words,
+};
 
 fn suggest_edit_only(dict: &Dictionary, word: &str, out: &mut Vec<String>) {
-    dict.suggester()
-        .with_ngram_suggestions(false)
-        .suggest(word, out);
+    dict.suggester().with_ngram_suggestions(false).suggest(word, out);
 }
 
 fn main() {
@@ -47,26 +58,12 @@ fn main() {
         }
         gaps += 1;
         let med: Vec<String> = med_ss
-            .lookup(
-                &s.typo,
-                symspell_rs::Verbosity::Closest,
-                2,
-                &None,
-                Some(3),
-                false,
-            )
+            .lookup(&s.typo, symspell_rs::Verbosity::Closest, 2, &None, Some(3), false)
             .into_iter()
             .map(|x| x.term)
             .collect();
         let en: Vec<String> = en_ss
-            .lookup(
-                &s.typo,
-                symspell_rs::Verbosity::Closest,
-                2,
-                &None,
-                Some(3),
-                false,
-            )
+            .lookup(&s.typo, symspell_rs::Verbosity::Closest, 2, &None, Some(3), false)
             .into_iter()
             .map(|x| x.term)
             .collect();

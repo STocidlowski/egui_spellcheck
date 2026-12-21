@@ -34,7 +34,7 @@ from models import MetathesaurusConcept
 
 logger = logging.getLogger("medical_spellcheck")
 
-UMLS_LOCATION = r"C:\Users\Shawn\PycharmProjects\downloads\umls_meta_extracted\umls-2025AA-metathesaurus-full\2025AA\META"
+UMLS_LOCATION = r"C:\Users\Shawn\PycharmProjects\downloads\umls_meta_extracted\umls-2026AA-metathesaurus-full\2026AA\META"
 MRCONSO_FILE = r"MRCONSO.RRF"
 
 # Semantic-type file (CUI -> semantic type / TUI). Used to drop whole *kinds* of
@@ -523,36 +523,35 @@ EXCLUDED_TTY = {
 # match obscure terms one by one.
 #
 # LICENSING NOTE (read before changing these sets):
-# The source vocabularies are split into two groups by *redistribution* rights,
-# because the generated word list is a derivative of the source content:
+# The generated word list is a derivative of the source content, so which
+# sources may feed a PUBLISHED build is a licensing question, not a quality one.
+# The rule for the default (public) build is:
 #
-#   FREE_SAB     - sources that may be freely redistributed (the derived word
-#                  list can ship publicly, e.g. bundled in this repository under
-#                  the project's MPL-2.0 code license). These are UMLS "category
-#                  0" style vocabularies with no additional downstream fees or
-#                  affiliate agreements:
+#   1. From UMLS, only sources whose Source Restriction Level (SRL) is 0 in that
+#      release's own MRSAB.RRF. This is not taken on trust: generate() reads
+#      MRSAB.RRF and refuses to build if any included source is not SRL 0 (see
+#      check_source_restriction_levels). SRL 0 sources carry no restrictions
+#      beyond the general terms of the UMLS licence; SRL 1-4 sources add the
+#      restrictions of section 12 of that licence.
+#   2. Anything else must come from a release its publisher puts in the public
+#      domain, read from the publisher's own file and never through UMLS.
+#
+#   FREE_SAB     - the UMLS sources of the public build:
 #                    RXNORM  - normalised clinical drug/ingredient/brand names
-#                              (NLM; also available as a standalone, fully free
-#                              RxNorm release, see --rxnorm-location).
-#                    ICD10CM - billable diagnosis names (US CDC/NCHS). NOTE:
-#                              the *UMLS* copy of ICD10CM is NOT freely
-#                              redistributable - it is UMLS licence category 4
-#                              (US) / 3 (non-US), because NLM's distribution
-#                              agreement with CDC/NCHS covers use within UMLS
-#                              rather than downstream republication. The
-#                              acquisition path is what makes it shippable: the
-#                              code list should be taken from the free CDC/NCHS
-#                              download (https://www.cdc.gov/nchs/icd/icd10cm.htm)
-#                              instead of MRCONSO.RRF. --icd10cm-source is
-#                              declared but NOT implemented and is rejected when
-#                              passed, so nobody mistakes its presence for a
-#                              solved licensing question.
-#                              Do NOT simply drop ICD10CM from FREE_SAB: 2,790
-#                              shipped entries (10.9%) come from no other
-#                              source.
+#                              (NLM, SRL 0; NLM states the RxNorm normalised
+#                              names and codes are in the public domain).
 #                    HPO     - Human Phenotype Ontology clinical phenotype
-#                              descriptions (permissive HPO license, attribution
-#                              required).
+#                              descriptions (SRL 0). HPO also publishes its own
+#                              licence terms (acknowledgement, version display,
+#                              no alteration of HPO files); they are quoted in
+#                              THIRD_PARTY_NOTICES.md, which carries the
+#                              attribution.
+#
+#   ICD-10-CM is NOT in FREE_SAB and must never be read from MRCONSO.RRF for a
+#   public build: the UMLS copy (SAB ICD10CM) is restriction category 4 for US
+#   users and 3 for non-US users. The same descriptions are published by
+#   CDC/NCHS; the public build reads that release directly via
+#   --icd10cm-source (see load_icd10cm_words).
 #
 #   LICENSED_SAB - clinically valuable but RESTRICTIVELY licensed sources whose
 #                  content (and therefore any derived word list) may NOT be
@@ -573,16 +572,18 @@ EXCLUDED_TTY = {
 # synonym sets. Note that many of these carry their own restrictive licenses.
 FREE_SAB = {
     "RXNORM",
-    "ICD10CM",
     "HPO",
 }
+
+# UMLS Source Restriction Level required of every source in a public build.
+PUBLIC_SRL = "0"
 
 LICENSED_SAB = {
     "SNOMEDCT_US",
     "MDR",
 }
 
-# Default allow-list: only the freely redistributable sources, so the bundled
+# Default allow-list: only the UMLS restriction-level-0 sources, so the bundled
 # output can be published. Enable the licensed sources with --include-licensed.
 INCLUDED_SAB = set(FREE_SAB)
 
@@ -851,12 +852,19 @@ def iter_concepts(path: str, limit: Optional[int] = None) -> Iterator[Metathesau
 def is_relevant(
     concept: MetathesaurusConcept,
     included_sab: Optional[set[str]] = None,
+    keep_obsolete_brands: bool = True,
 ) -> bool:
     """Keep only English, non-suppressed concept names from high-yield sources.
 
     Filtering, in order:
 
-    * language must be English and the record must not be suppressed;
+    * language must be English and the record must not be suppressed, with one
+      exception when ``keep_obsolete_brands`` is set (the default): an RxNorm
+      brand name (``SAB`` RXNORM, ``TTY`` BN) marked obsolete is kept. RxNorm
+      obsoletes a brand when the product leaves the market, but clinicians go
+      on writing the name for years - as shorthand for the drug, and in
+      medication histories - so "Vioxx" and "Darvon" are still correct
+      spellings. Editor-suppressed (Y/E) rows stay dropped;
     * the source vocabulary (``SAB``) must be in ``included_sab`` (defaults to
       :data:`INCLUDED_SAB`) - this is the biggest quality/size lever, removing
       whole low-yield sources such as the NCBI Taxonomy (bacteria/species
@@ -870,7 +878,13 @@ def is_relevant(
         included_sab = INCLUDED_SAB
     if concept.LAT != UMLSLanguageOfTerm.ENG:
         return False
-    if concept.SUPPRESS in (UMLSSuppresssFlag.O, UMLSSuppresssFlag.Y, UMLSSuppresssFlag.E):
+    if concept.SUPPRESS in (UMLSSuppresssFlag.Y, UMLSSuppresssFlag.E):
+        return False
+    if concept.SUPPRESS == UMLSSuppresssFlag.O and not (
+        keep_obsolete_brands
+        and concept.SAB == "RXNORM"
+        and concept.TTY == UMLSTermAbbreviation.BN
+    ):
         return False
     if included_sab and concept.SAB not in included_sab:
         return False
@@ -1057,6 +1071,8 @@ def build_word_set(
     concepts: Iterable[MetathesaurusConcept],
     included_sab: Optional[set[str]] = None,
     exclude_cuis: Optional[set[str]] = None,
+    keep_obsolete_brands: bool = True,
+    obsolete_brand_only: Optional[set[str]] = None,
 ) -> set[str]:
     """Build the de-duplicated set of dictionary words from concept records.
 
@@ -1064,21 +1080,99 @@ def build_word_set(
     allow-list); ``None`` uses the default :data:`INCLUDED_SAB`. ``exclude_cuis``
     is an optional set of concept identifiers to skip entirely (e.g. the
     taxonomy / organism CUIs from :func:`load_excluded_cuis`).
+
+    If ``obsolete_brand_only`` is given it is filled with the words that came
+    *only* from obsolete RxNorm brand rows (see :func:`is_relevant`), i.e. the
+    words that are in the result solely because ``keep_obsolete_brands`` is on.
+    :func:`drop_near_miss_words` screens exactly that set.
     """
     words: set[str] = set()
+    current: set[str] = set()
     for concept in concepts:
         if exclude_cuis and concept.CUI in exclude_cuis:
             continue
-        if not is_relevant(concept, included_sab=included_sab):
+        if not is_relevant(
+            concept, included_sab=included_sab, keep_obsolete_brands=keep_obsolete_brands
+        ):
             continue
         # ``from_icd10cm`` lets the ICD-10 *shape* rule fire only on rows that
         # actually are ICD-10 codes, so B12/C18/T11 (real terms that merely look
         # like codes) survive from their HPO/RxNorm rows.
+        obsolete = concept.SUPPRESS == UMLSSuppresssFlag.O
         for word in extract_words(
             concept.STR, from_icd10cm=concept.SAB == "ICD10CM"
         ):
             words.add(word)
+            if not obsolete:
+                current.add(word)
+    if obsolete_brand_only is not None:
+        obsolete_brand_only.clear()
+        obsolete_brand_only.update(words - current)
     return words
+
+
+def _one_deletion_forms(word: str) -> set[str]:
+    return {word[:i] + word[i + 1 :] for i in range(len(word))}
+
+
+def _is_one_edit_apart(a: str, b: str) -> bool:
+    """True if ``a`` and ``b`` differ by exactly one insertion, deletion,
+    substitution or transposition of adjacent letters."""
+    if a == b:
+        return False
+    if len(a) == len(b):
+        diff = [i for i in range(len(a)) if a[i] != b[i]]
+        if len(diff) == 1:
+            return True
+        return (
+            len(diff) == 2
+            and diff[1] == diff[0] + 1
+            and a[diff[0]] == b[diff[1]]
+            and a[diff[1]] == b[diff[0]]
+        )
+    longer, shorter = (a, b) if len(a) > len(b) else (b, a)
+    return len(longer) - len(shorter) == 1 and shorter in _one_deletion_forms(longer)
+
+
+def drop_near_miss_words(
+    candidates: Iterable[str], accepted: Iterable[str]
+) -> tuple[set[str], dict[str, str]]:
+    """Split ``candidates`` into those safe to add and those that would mask a typo.
+
+    A candidate is dropped when it is exactly one edit (insert, delete,
+    substitute, or swap of adjacent letters; case ignored) from a word in
+    ``accepted``: adding it would make that one-keystroke slip stop being
+    flagged. This is what keeps obsolete brand names from teaching the checker
+    ``azinthromycin`` (one letter from azithromycin) or ``arisoprodol``
+    (carisoprodol), both of which RxNorm lists as obsolete brands.
+
+    Returns ``(kept, dropped)`` where ``dropped`` maps each rejected candidate to
+    one accepted word it collides with (the smallest, for a stable log).
+    Candidates are not compared with each other, and a candidate that is itself
+    in ``accepted`` under another casing is kept.
+    """
+    accepted_lower = {word.lower() for word in accepted}
+    index: dict[str, set[str]] = {}
+    for word in accepted_lower:
+        index.setdefault(word, set()).add(word)
+        for form in _one_deletion_forms(word):
+            index.setdefault(form, set()).add(word)
+    kept: set[str] = set()
+    dropped: dict[str, str] = {}
+    for candidate in sorted(candidates):
+        lower = candidate.lower()
+        if lower in accepted_lower:
+            kept.add(candidate)
+            continue
+        nearby: set[str] = set()
+        for form in {lower} | _one_deletion_forms(lower):
+            nearby |= index.get(form, set())
+        hits = sorted(word for word in nearby if _is_one_edit_apart(lower, word))
+        if hits:
+            dropped[candidate] = hits[0]
+        else:
+            kept.add(candidate)
+    return kept, dropped
 
 
 class ReferenceDictionaryError(FileNotFoundError):
@@ -1795,6 +1889,185 @@ def collapse_attested_pairs(
     return {word for word in words if word not in removed}, flags
 
 
+class SourceRestrictionError(ValueError):
+    """An included UMLS source is not cleared for a redistributable build."""
+
+
+def load_source_restriction_levels(meta_dir: str) -> dict[str, str]:
+    """Map each current source abbreviation (``RSAB``) to its ``SRL``.
+
+    Read from ``MRSAB.RRF`` in the ``META`` directory, the release's own record
+    of each source's restriction level (field 14, ``SRL``; field 4 is ``RSAB``;
+    field 22, ``CURVER``, is ``Y`` for the version actually in the release).
+    Raises :class:`FileNotFoundError` if the file is absent: without it the
+    restriction level cannot be checked, and guessing is exactly what this
+    check exists to prevent.
+    """
+    path = os.path.join(meta_dir, "MRSAB.RRF")
+    levels: dict[str, str] = {}
+    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        for raw in handle:
+            parts = raw.rstrip("\r\n").split("|")
+            if len(parts) < 22:
+                continue
+            if parts[21] and parts[21] != "Y":
+                continue
+            rsab, srl = parts[3], parts[13]
+            if rsab:
+                levels[rsab] = srl
+    return levels
+
+
+def check_source_restriction_levels(
+    included_sab: Iterable[str],
+    levels: dict[str, str],
+    required: str = PUBLIC_SRL,
+) -> None:
+    """Refuse a public build that includes any source that is not ``required``.
+
+    Raises :class:`SourceRestrictionError` naming every offending source and its
+    level, including sources absent from ``levels`` (an unknown level is not a
+    cleared one).
+    """
+    bad = sorted(
+        (sab, levels.get(sab, "unknown"))
+        for sab in included_sab
+        if levels.get(sab) != required
+    )
+    if bad:
+        listing = ", ".join(f"{sab} (SRL {level})" for sab, level in bad)
+        raise SourceRestrictionError(
+            f"Source(s) not at UMLS restriction level {required}: {listing}. A "
+            "dictionary built from them must not be published. Remove them from "
+            "the source list, or pass --allow-restricted-sources for a private "
+            "build that will not be redistributed."
+        )
+
+
+# ICD-10-CM tabular XML elements whose text names the condition a code covers:
+# the code's own description and its inclusion terms. Notes under ``excludes1``,
+# ``excludes2``, ``codeFirst``, ``codeAlso`` and ``useAdditionalCode`` point at
+# *other* codes (whose own descriptions are read anyway), and the instructional
+# notes are prose about coding, so neither is vocabulary for this code.
+_ICD10CM_NOTE_PARENTS = ("inclusionTerm", "includes")
+
+# A parenthesised code reference inside a description: "(J4B)", "(K52.9)",
+# "(A00-B99)", "(S00.-)", "(K65-K68, K6A)". These are pointers, not words.
+# Most are caught later by the ICD-10 code-shape rule in is_valid_alnum_token,
+# but that rule expects digits after the letter and so misses the newer
+# categories with a letter in third place (J4B, K6A), which would otherwise be
+# shipped as "words". Removing the reference at the source catches every shape.
+_ICD10CM_CODE = r"[A-Z][0-9][0-9A-Z](?:\.[0-9A-Z-]{1,4})?-?"
+_ICD10CM_CODE_REFERENCE = re.compile(
+    r"\(\s*" + _ICD10CM_CODE + r"(?:\s*[-,]\s*" + _ICD10CM_CODE + r")*\s*\)"
+)
+
+
+def _strip_icd10cm_code_references(text: str) -> str:
+    return _ICD10CM_CODE_REFERENCE.sub(" ", text).strip()
+
+
+def iter_icd10cm_descriptions(path: str) -> Iterator[str]:
+    """Yield the description strings of a CDC/NCHS ICD-10-CM release file.
+
+    Reads the publisher's own files, never the UMLS copy. Two layouts are
+    accepted, chosen by extension:
+
+    * ``.xml`` - the *tabular* file from the "table and index" archive
+      (``icd10cm-tabular*.xml``). Yields every ``<desc>`` (chapter, section and
+      code descriptions) and every ``<note>`` under ``<inclusionTerm>`` or
+      ``<includes>``. This is the fuller source and the one the shipped
+      dictionary is built from.
+    * ``.txt`` - the *order* file from the "code descriptions" archive
+      (``icd10cm-order-YYYY.txt``): fixed-width, long description from column
+      78. Code descriptions only, no inclusion terms.
+    """
+    lower = path.lower()
+    if lower.endswith(".xml"):
+        import xml.etree.ElementTree as ElementTree
+
+        stack: list[str] = []
+        for event, element in ElementTree.iterparse(path, events=("start", "end")):
+            if event == "start":
+                stack.append(element.tag)
+                continue
+            stack.pop()
+            text = _strip_icd10cm_code_references("".join(element.itertext()))
+            if element.tag == "desc" and text:
+                yield text
+            elif (
+                element.tag == "note"
+                and text
+                and stack
+                and stack[-1] in _ICD10CM_NOTE_PARENTS
+            ):
+                yield text
+            if element.tag in ("diag", "section", "chapter"):
+                element.clear()
+        return
+    if lower.endswith(".txt"):
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for raw in handle:
+                line = raw.rstrip("\r\n")
+                # order number (5) + space + code (7) + space + header flag (1)
+                # + space + short description (60) + space + long description.
+                if len(line) > 77 and line[:5].isdigit():
+                    text = _strip_icd10cm_code_references(line[77:])
+                    if text:
+                        yield text
+        return
+    raise ValueError(
+        f"Unrecognised ICD-10-CM source {path!r}: expected the CDC/NCHS tabular "
+        "XML (icd10cm-tabular*.xml) or order file (icd10cm-order-YYYY.txt)."
+    )
+
+
+def detect_icd10cm_release(path: str) -> str:
+    """The fiscal year of an ICD-10-CM release file, or ``"unknown"``.
+
+    Taken from the tabular XML's ``<version>`` element when present, else from a
+    four-digit year in the file name.
+    """
+    if path.lower().endswith(".xml"):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                head = handle.read(4096)
+        except OSError:
+            head = ""
+        match = re.search(r"<version>\s*(\d{4})\s*</version>", head)
+        if match:
+            return match.group(1)
+    match = re.search(r"(20\d{2})", os.path.basename(path))
+    return match.group(1) if match else "unknown"
+
+
+def load_icd10cm_words(path: str) -> set[str]:
+    """Dictionary words from a CDC/NCHS ICD-10-CM release file.
+
+    Each description goes through :func:`extract_words` with
+    ``from_icd10cm=True``, exactly as the UMLS ``ICD10CM`` rows used to, so the
+    same code-shape and token filters apply. Raises :class:`ValueError` if the
+    file yields nothing: an empty result means the wrong file was passed, and a
+    silent zero would ship a dictionary missing a tenth of its vocabulary.
+    """
+    words: set[str] = set()
+    descriptions = 0
+    for text in iter_icd10cm_descriptions(path):
+        descriptions += 1
+        for word in extract_words(text, from_icd10cm=True):
+            words.add(word)
+    if not descriptions:
+        raise ValueError(f"No ICD-10-CM descriptions found in {path!r}")
+    logger.info(
+        "ICD-10-CM (CDC/NCHS %s): %d word(s) from %d description(s) in %s",
+        detect_icd10cm_release(path),
+        len(words),
+        descriptions,
+        path,
+    )
+    return words
+
+
 def load_mesh_words(
     mesh_file: str,
     kinds: Optional[set[str]] = None,
@@ -1825,7 +2098,7 @@ def load_mesh_words(
     Licensing: MeSH redistribution requires the phrase "Courtesy of the U.S.
     National Library of Medicine" to appear conspicuously, and a frozen snapshot
     must say so. :func:`provenance_comment` records the release year in the
-    ``.dic`` header; ``THIRD_PARTY_NOTICES.md`` (owned by another agent) carries
+    ``.dic`` header; ``THIRD_PARTY_NOTICES.md`` carries
     the attribution itself. A build that includes MeSH is NOT equivalent to a
     FREE_SAB-only build.
     """
@@ -1877,6 +2150,8 @@ def provenance_comment(
     included_sab: Optional[set[str]] = None,
     generated_utc: Optional[str] = None,
     mesh_year: Optional[int] = None,
+    restriction_levels: Optional[dict[str, str]] = None,
+    icd10cm_source: Optional[str] = None,
 ) -> list[str]:
     """Build the ``#``-prefixed provenance header for ``medical.dic``.
 
@@ -1903,6 +2178,16 @@ def provenance_comment(
         f"# UMLS release: {release}",
         f"# source vocabularies (SAB): {sabs}",
     ]
+    if restriction_levels is not None and included_sab:
+        levels = ", ".join(
+            f"{sab}={restriction_levels.get(sab, 'unknown')}" for sab in sorted(included_sab)
+        )
+        lines.append(f"# UMLS source restriction levels (SRL, from MRSAB.RRF): {levels}")
+    if icd10cm_source:
+        lines.append(
+            f"# ICD-10-CM: CDC/NCHS FY{detect_icd10cm_release(icd10cm_source)} release "
+            f"({os.path.basename(icd10cm_source)}), read directly, not via UMLS"
+        )
     if mesh_year:
         # NLM's terms require a frozen snapshot to say it is frozen.
         lines.append(
@@ -2011,6 +2296,11 @@ def generate(
     emit_hyphen_sub_parts: bool = True,
     decapitalise: bool = True,
     mesh_file: Optional[str] = None,
+    icd10cm_source: Optional[str] = None,
+    allow_restricted_sources: bool = False,
+    keep_obsolete_brands: bool = True,
+    drop_brand_near_misses: bool = True,
+    near_miss_report: Optional[str] = None,
 ) -> tuple[str, str]:
     """End-to-end generation of the medical Hunspell/MySpell dictionary.
 
@@ -2022,8 +2312,15 @@ def generate(
     UMLS release / SAB set / run date / entry count as ``#`` comment lines at the
     top of ``medical.dic``.
 
+    ``icd10cm_source`` is the path of a CDC/NCHS ICD-10-CM release file (see
+    :func:`iter_icd10cm_descriptions`); its words are merged with the UMLS-derived
+    ones before de-duplication. Unless ``allow_restricted_sources`` (or
+    ``include_licensed``) is set, every included UMLS source must be at
+    restriction level 0 in the release's ``MRSAB.RRF`` or the build is refused
+    (:func:`check_source_restriction_levels`).
+
     ``included_sab`` selects the source vocabularies to keep; ``None`` uses the
-    freely redistributable default (:data:`FREE_SAB`). ``include_licensed`` adds
+    restriction-level-0 default (:data:`FREE_SAB`). ``include_licensed`` adds
     the restrictively licensed sources (:data:`LICENSED_SAB`, e.g. SNOMED CT and
     MedDRA); the resulting word list is a derivative of licensed content and
     MUST NOT be redistributed. ``extra_sources`` is an optional list of extra
@@ -2053,6 +2350,23 @@ def generate(
         len(included_sab) if included_sab else "all",
         ", ".join(sorted(included_sab)) if included_sab else "(all)",
     )
+    # Check restriction levels before any streaming, for the same reason as the
+    # reference check below: a build that must not ship should fail in seconds.
+    restriction_levels: Optional[dict[str, str]] = None
+    if include_licensed or allow_restricted_sources or not included_sab:
+        logger.warning(
+            "Source restriction levels are NOT being enforced; this output is "
+            "for private use and MUST NOT be redistributed."
+        )
+    else:
+        restriction_levels = load_source_restriction_levels(umls_location)
+        check_source_restriction_levels(included_sab, restriction_levels)
+        logger.info(
+            "All included UMLS sources are at restriction level %s in MRSAB.RRF",
+            PUBLIC_SRL,
+        )
+    if icd10cm_source and not os.path.exists(icd10cm_source):
+        raise FileNotFoundError(f"--icd10cm-source not found: {icd10cm_source}")
     # Validate the de-dup reference *before* spending ~3 minutes streaming
     # MRCONSO, so a wrong path fails immediately instead of silently producing a
     # bloated dictionary.
@@ -2069,13 +2383,31 @@ def generate(
     concepts = chain.from_iterable(iter_concepts(src) for src in sources)
     if limit is not None:
         concepts = islice(concepts, limit)
+    obsolete_brand_only: set[str] = set()
     words = build_word_set(
         concepts,
         included_sab=included_sab,
         exclude_cuis=exclude_cuis,
+        keep_obsolete_brands=keep_obsolete_brands,
+        obsolete_brand_only=obsolete_brand_only,
     )
+    if obsolete_brand_only:
+        logger.info(
+            "%d word(s) come only from obsolete RxNorm brand names",
+            len(obsolete_brand_only),
+        )
     logger.info("Extracted %d unique words", len(words))
     log_parse_drop_counts()
+    if icd10cm_source:
+        # Merged BEFORE de-duplication, like every other source, so ordinary
+        # English words in the descriptions are removed by the normal pipeline.
+        before = len(words)
+        icd_words = load_icd10cm_words(icd10cm_source)
+        obsolete_brand_only -= icd_words
+        words |= icd_words
+        logger.info(
+            "Merged CDC/NCHS ICD-10-CM vocabulary; %d -> %d words", before, len(words)
+        )
     mesh_year: Optional[int] = None
     if mesh_file:
         # MeSH is merged BEFORE de-duplication so ordinary English MeSH labels
@@ -2085,6 +2417,7 @@ def generate(
 
         before = len(words)
         mesh_words = load_mesh_words(mesh_file)
+        obsolete_brand_only -= mesh_words
         words |= mesh_words
         mesh_year = mesh.MESH_YEAR
         logger.info(
@@ -2093,6 +2426,7 @@ def generate(
             before,
             len(words),
         )
+    words_before_sub_parts = set(words)
     if emit_hyphen_sub_parts:
         # Emit the hyphen-separated parts as standalone entries: the Rust
         # tokenizer never asks about a hyphenated token, so a hyphenated head
@@ -2105,6 +2439,18 @@ def generate(
             before,
             len(words),
         )
+    # Settle which words exist ONLY because of obsolete brands, now that the
+    # hyphen sub-parts are in. Everything a current source supplies, directly or
+    # as a sub-part ("Alka" from the current "Alka-Seltzer"), is attested. What
+    # is left is the obsolete-only words AND their sub-parts: a sub-part of an
+    # obsolete brand is as unvetted as the brand, and is the form the Rust
+    # tokenizer actually asks about, so it must be screened too.
+    obsolete_brand_only &= words_before_sub_parts
+    if obsolete_brand_only:
+        current_words = words_before_sub_parts - obsolete_brand_only
+        if emit_hyphen_sub_parts:
+            current_words = add_hyphen_sub_parts(current_words)
+        obsolete_brand_only = words - current_words
     reference: set[str] = set()
     if exclude_dic:
         # Expand the reference dictionary with its affix rules so derived forms
@@ -2113,6 +2459,31 @@ def generate(
             reference = load_reference_words_expanded(exclude_dic, exclude_aff)
         else:
             reference = load_reference_words(exclude_dic)
+        if obsolete_brand_only and drop_brand_near_misses:
+            # Screen the obsolete-brand-only words against everything else that
+            # will be accepted (the other medical words and all of en_US). Done
+            # here because this is the first point both sets exist.
+            others = words - obsolete_brand_only
+            _, near_misses = drop_near_miss_words(obsolete_brand_only, others | reference)
+            words -= set(near_misses)
+            if near_miss_report:
+                # One "dropped<TAB>collides-with" line per rejected brand, so a
+                # maintainer can review them and promote real ones to
+                # MUST_HAVE_TERMS.
+                with open(near_miss_report, "w", encoding="utf-8", newline="\n") as handle:
+                    for word in sorted(near_misses, key=str.lower):
+                        handle.write(f"{word}\t{near_misses[word]}\n")
+            sample = ", ".join(
+                f"{word}~{near_misses[word]}" for word in sorted(near_misses)[:12]
+            )
+            logger.info(
+                "Dropped %d of %d obsolete brand name(s) that are one edit from an "
+                "accepted word (e.g. %s); %d kept",
+                len(near_misses),
+                len(obsolete_brand_only),
+                sample,
+                len(obsolete_brand_only) - len(near_misses),
+            )
         if reference:
             before = len(words)
             words = remove_reference_words(words, reference)
@@ -2224,6 +2595,8 @@ def generate(
             umls_location=umls_location,
             included_sab=included_sab,
             mesh_year=mesh_year,
+            restriction_levels=restriction_levels,
+            icd10cm_source=icd10cm_source,
         )
     dic_path, aff_path = write_dictionary(
         words, output_dir=output_dir, flags=head_flags, provenance=provenance
@@ -2372,7 +2745,7 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=None,
         help=(
             "Comma-separated source vocabularies (SAB) to keep (default: the "
-            "freely redistributable FREE_SAB set: "
+            "restriction-level-0 FREE_SAB set: "
             + ", ".join(sorted(FREE_SAB))
             + "). Pass 'all' to accept every source. NOTE: many other sources "
             "carry restrictive licenses; only publish output built from freely "
@@ -2398,7 +2771,8 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help=(
             "Optional directory containing a standalone RxNorm release "
             "(RXNCONSO.RRF). When given, its concepts are parsed in addition "
-            "to the UMLS MRCONSO.RRF. RxNorm is fully free to redistribute."
+            "to the UMLS MRCONSO.RRF. Only its SAB=RXNORM rows are kept by the "
+            "default source list."
         ),
     )
     parser.add_argument(
@@ -2410,32 +2784,54 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--icd10cm-source",
         default=None,
         help=(
-            "NOT IMPLEMENTED - passing it is a hard error. Intended future path "
-            "to a CDC/NCHS ICD-10-CM code list to use instead of the UMLS "
-            "ICD10CM copy. The UMLS copy is licence category 4 (US) / 3 "
-            "(non-US), because NLM's agreement with CDC/NCHS covers use within "
-            "UMLS rather than downstream republication, so a shippable build "
-            "should source those terms from the free CDC/NCHS download "
-            "(https://www.cdc.gov/nchs/icd/icd10cm.htm). No code reads this "
-            "flag, so it is rejected rather than accepted-and-ignored: silently "
-            "ignoring it let a caller believe the licensing question was "
-            "resolved when the output was still built from the UMLS copy."
+            "Path to a CDC/NCHS ICD-10-CM release file: the tabular XML "
+            "(icd10cm-tabular*.xml, descriptions plus inclusion terms; "
+            "recommended) or the order file (icd10cm-order-YYYY.txt, code "
+            "descriptions only). Its words are merged into the dictionary. "
+            "This is the ONLY way ICD-10-CM vocabulary enters a public build: "
+            "the UMLS copy (SAB ICD10CM) is restriction category 4 (US) / 3 "
+            "(non-US) and is refused. Download from "
+            "https://www.cdc.gov/nchs/icd/icd-10-cm/files.html"
+        ),
+    )
+    parser.add_argument(
+        "--no-obsolete-brands",
+        dest="keep_obsolete_brands",
+        action="store_false",
+        help=(
+            "Drop RxNorm brand names that RxNorm marks obsolete (products no "
+            "longer marketed). They are kept by default because clinicians keep "
+            "writing them."
+        ),
+    )
+    parser.add_argument(
+        "--keep-brand-near-misses",
+        dest="drop_brand_near_misses",
+        action="store_false",
+        help=(
+            "Keep obsolete brand names even when they are one edit from an "
+            "accepted word. By default those are dropped, because accepting "
+            "them hides one-keystroke misspellings of the nearby word."
+        ),
+    )
+    parser.add_argument(
+        "--near-miss-report",
+        default=None,
+        help=(
+            "Write the obsolete brand names dropped as near-misses, with the "
+            "word each collides with, to this file (tab-separated) for review."
+        ),
+    )
+    parser.add_argument(
+        "--allow-restricted-sources",
+        action="store_true",
+        help=(
+            "Skip the check that every included UMLS source is at restriction "
+            "level 0 in MRSAB.RRF. For private builds only: the output MUST NOT "
+            "be redistributed."
         ),
     )
     args = parser.parse_args(argv)
-    if args.icd10cm_source:
-        # Fail loudly and BEFORE any work: a build takes ~3 minutes streaming
-        # MRCONSO, and a silently-ignored flag is the exact failure mode this
-        # generator has been bitten by elsewhere (see --allow-missing-reference).
-        parser.error(
-            "--icd10cm-source is not implemented: nothing reads it, so passing "
-            f"it ({args.icd10cm_source!r}) would have no effect. The output "
-            "would still be built from the UMLS ICD10CM copy, which is licence "
-            "category 4 (US) / 3 (non-US) and is NOT cleared for downstream "
-            "redistribution. Omit the flag; sourcing ICD-10-CM terms from the "
-            "free CDC/NCHS download is unimplemented work, not a path to "
-            "point at."
-        )
     return args
 
 
@@ -2467,4 +2863,9 @@ if __name__ == "__main__":
         emit_hyphen_sub_parts=args.emit_hyphen_sub_parts,
         decapitalise=args.decapitalise,
         mesh_file=args.mesh_file or None,
+        icd10cm_source=args.icd10cm_source or None,
+        allow_restricted_sources=args.allow_restricted_sources,
+        keep_obsolete_brands=args.keep_obsolete_brands,
+        drop_brand_near_misses=args.drop_brand_near_misses,
+        near_miss_report=args.near_miss_report or None,
     )

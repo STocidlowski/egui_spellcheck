@@ -9,13 +9,13 @@
 //! `suggester.rs:205`). That fallback is O(N) in dictionary size, which is what
 //! makes `suggest` slow: measured in-repo at ~38 ms p50 / ~84 ms p99 for the
 //! merged base+medical path, and up to ~1.2 s for the base dictionary alone on
-//! long words. On the 48-word medical corpus the fallback now costs ~764 ms per
-//! pass where the hybrid costs ~4 ms.
+//! long words. On the 48-word medical corpus the fallback now costs ~984 ms per
+//! pass where the hybrid costs ~6 ms.
 //!
 //! spellbook exposes `Suggester::with_ngram_suggestions(false)`, so the fallback
-//! can simply be switched off. Turning it off alone is a ~40x speedup but costs
-//! recall, because the fallback was doing real work: on the medical list, top-8
-//! recall of the correct word drops from 99.1% to 98.4%.
+//! can simply be switched off. Turning it off alone removes almost all of the
+//! cost but loses recall, because the fallback was doing real work: on the
+//! medical list, top-8 recall of the correct word drops from 98.9% to 98.1%.
 //!
 //! This module supplies a replacement fallback with the same role but O(1)-ish
 //! lookup: a SymSpell delete index built from the medical vocabulary. Keeping
@@ -25,26 +25,26 @@
 //!
 //! ## Measured tradeoff (see `benches/hybrid.rs`, `examples/prefix_tuning.rs`)
 //!
-//! Re-measured 2026-12-08 against the regenerated 27,756-entry dictionary, top-8
+//! Re-measured 2026-12-21 against the shipped 30,257-entry dictionary, top-8
 //! recall of the ground-truth word over 800 medical typos:
 //!
 //! | path | medical top-8 recall |
 //! |---|---|
-//! | spellbook, ngram on (the slow fallback this replaces) | 99.1% |
-//! | spellbook, ngram off (edit pass alone) | 98.4% |
-//! | spellbook edit pass + this index | 99.0% |
+//! | spellbook, ngram on (the slow fallback this replaces) | 98.9% |
+//! | spellbook, ngram off (edit pass alone) | 98.1% |
+//! | spellbook edit pass + this index | 98.9% |
 //!
-//! The point is that the index recovers nearly all of the recall that switching
-//! the ngram fallback off would otherwise cost, at a fraction of the cost. The
-//! 0.1-point gap between the first and third rows is not distinguishable from
-//! noise at n=800.
+//! The point is that the index recovers the recall that switching the ngram
+//! fallback off would otherwise cost, at a fraction of the cost.
 //!
 //! Earlier figures here (93.6% / 82.0% / 94.8%) were measured against the
-//! previous 25,703-entry dictionary and no longer reproduce: the regenerated
-//! dictionary's hyphen sub-part and lowercase headwords made the edit pass alone
-//! substantially stronger, which compresses the gap between all three rows.
+//! 25,703-entry dictionary published in 0.36.3 and no longer reproduce: the
+//! regenerated dictionary's hyphen sub-part and lowercase headwords made the
+//! edit pass alone substantially stronger, which compresses the gap between all
+//! three rows.
 //!
-//! Cost, measured on the same build: ~14 MiB resident and ~136 ms one-time build
+//! Cost, measured on an intermediate 27,756-entry build and not re-measured on
+//! the shipped dictionary: ~14 MiB resident and ~136 ms one-time build
 //! at `prefix_length = 5`. Recall was previously measured flat across
 //! `prefix_length` 5/6/7 while RSS went 12 -> 20 -> 34 MiB, so 5 is the right
 //! setting. (`benches/hybrid.rs` builds its index at `prefix_length = 7`, which
@@ -67,13 +67,16 @@
 use spellbook::Dictionary;
 
 #[cfg(all(feature = "fast-suggest", feature = "medical-en"))]
-use symspell_rs::{SymSpell, Verbosity};
+use symspell_rs::{
+    SymSpell,
+    Verbosity,
+};
 
 /// Prefix length for the delete index. 5 is chosen deliberately: recall was
 /// measured flat at 5, 6 and 7 while resident memory was 12 / 20 / 34 MiB, so 5
 /// buys the same recall for the least memory. That sweep (`examples/prefix_tuning.rs`)
-/// was run against the previous 25,703-entry dictionary and has not been re-run
-/// since the 2026-12-08 regeneration; the memory scaling is a property of the
+/// was run against the 25,703-entry dictionary published in 0.36.3 and has not
+/// been re-run since the dictionary was regenerated; the memory scaling is a property of the
 /// index structure, not of the vocabulary, so the choice still holds.
 #[cfg(all(feature = "fast-suggest", feature = "medical-en"))]
 const PREFIX_LENGTH: usize = 5;
@@ -83,7 +86,7 @@ const PREFIX_LENGTH: usize = 5;
 #[cfg(all(feature = "fast-suggest", feature = "medical-en"))]
 const MAX_EDIT_DISTANCE: usize = 2;
 
-/// How many fallback candidates to request from SymSpell. The context menu shows
+/// How many fallback candidates to request from `SymSpell`. The context menu shows
 /// 8 suggestions total, so anything beyond this is discarded anyway.
 #[cfg(all(feature = "fast-suggest", feature = "medical-en"))]
 const MAX_FALLBACK_RESULTS: usize = 8;
@@ -177,7 +180,7 @@ fn medical_index() -> Option<&'static MedicalIndex> {
 /// `wasm32` `prewarm()` is documented to run eagerly on the calling thread, so
 /// the cost lands there — still a better place than the first context menu.
 #[cfg(all(feature = "fast-suggest", feature = "medical-en"))]
-pub(crate) fn warm_index() {
+pub fn warm_index() {
     let _ = medical_index();
 }
 
@@ -187,7 +190,7 @@ pub(crate) fn warm_index() {
 /// index is unavailable, so there is no non-test caller, and keeping an unused
 /// accessor would be dead weight.
 #[cfg(all(test, feature = "fast-suggest", feature = "medical-en"))]
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     medical_index().is_some()
 }
 
@@ -195,20 +198,18 @@ pub(crate) fn enabled() -> bool {
 /// switched off. This is the cheap first step of the fast path.
 #[cfg(feature = "fast-suggest")]
 fn edit_only_suggest(dict: &Dictionary, word: &str, out: &mut Vec<String>) {
-    dict.suggester()
-        .with_ngram_suggestions(false)
-        .suggest(word, out);
+    dict.suggester().with_ngram_suggestions(false).suggest(word, out);
 }
 
 /// The fast suggestion path: spellbook's affix-aware edit pass first, and the
-/// SymSpell index only when that pass found nothing.
+/// `SymSpell` index only when that pass found nothing.
 ///
 /// Only compiled where it is called (the `fast-suggest` + `medical-en` branch of
 /// `CheckContext::suggestions`); there is deliberately no stub for the disabled
 /// configuration, because the call site is gated by the same `cfg` and a stub
 /// would just be dead code.
 #[cfg(all(feature = "fast-suggest", feature = "medical-en"))]
-pub(crate) fn suggest(base: &Dictionary, medical: &Dictionary, word: &str) -> Option<Vec<String>> {
+pub fn suggest(base: &Dictionary, medical: &Dictionary, word: &str) -> Option<Vec<String>> {
     let index = medical_index()?;
     let mut out = Vec::new();
     // Base dictionary first: its edit pass is affix-aware and covers ordinary
@@ -239,12 +240,8 @@ pub(crate) fn suggest(base: &Dictionary, medical: &Dictionary, word: &str) -> Op
 /// Compiled wherever it is called: the `fast-suggest` path and the `medical-en`
 /// merge, plus under `test` so the ordering contract stays covered in a minimal
 /// feature build.
-#[cfg(any(
-    test,
-    feature = "medical-en",
-    all(feature = "fast-suggest", feature = "medical-en")
-))]
-pub(crate) fn append_unique(out: &mut Vec<String>, extra: Vec<String>) {
+#[cfg(any(test, feature = "medical-en", all(feature = "fast-suggest", feature = "medical-en")))]
+pub fn append_unique(out: &mut Vec<String>, extra: Vec<String>) {
     for s in extra {
         if !out.contains(&s) {
             out.push(s);
@@ -273,22 +270,17 @@ mod tests {
 
     #[test]
     fn append_unique_preserves_order_and_drops_duplicates() {
-        let mut out = vec!["a".to_string(), "b".to_string()];
+        let mut out = vec!["a".to_owned(), "b".to_owned()];
         append_unique(
             &mut out,
-            vec![
-                "b".to_string(),
-                "c".to_string(),
-                "a".to_string(),
-                "d".to_string(),
-            ],
+            vec!["b".to_owned(), "c".to_owned(), "a".to_owned(), "d".to_owned()],
         );
         assert_eq!(out, vec!["a", "b", "c", "d"]);
     }
 
     #[test]
     fn append_unique_is_a_noop_on_empty_input() {
-        let mut out = vec!["a".to_string()];
+        let mut out = vec!["a".to_owned()];
         append_unique(&mut out, Vec::new());
         assert_eq!(out, vec!["a"]);
     }
@@ -296,11 +288,11 @@ mod tests {
     #[test]
     fn dedup_preserving_order_matches_append_unique() {
         let words = vec![
-            "x".to_string(),
-            "y".to_string(),
-            "x".to_string(),
-            "z".to_string(),
-            "y".to_string(),
+            "x".to_owned(),
+            "y".to_owned(),
+            "x".to_owned(),
+            "z".to_owned(),
+            "y".to_owned(),
         ];
         let mut out = Vec::new();
         append_unique(&mut out, words.clone());

@@ -5,12 +5,26 @@
 //! `SpellCache` (which owns the per-word memo and the grammar spans). This
 //! measures both at realistic and worst-case sizes so the fix can be sized to
 //! the problem instead of guessed at.
+#![expect(clippy::print_stdout, reason = "a measurement tool: its report is the stdout output")]
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "synthetic sizes and checksums bounded by small loop counts, far below usize::MAX"
+)]
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::hash::{Hash, Hasher};
-use std::time::Instant;
+use std::{
+    collections::{
+        BTreeSet,
+        HashMap,
+        HashSet,
+    },
+    hash::{
+        Hash as _,
+        Hasher as _,
+    },
+    time::Instant,
+};
 
-/// Mirror of `CheckContext::signature` in src/spell_check.rs.
+/// Mirror of `CheckContext::signature` in `src/spell_check.rs`.
 fn signature(personal: &BTreeSet<String>, ignored: &HashSet<String>) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for w in personal {
@@ -31,7 +45,10 @@ fn signature(personal: &BTreeSet<String>, ignored: &HashSet<String>) -> u64 {
 /// struct has the same size and allocation profile as the real one, which is the
 /// whole point of measuring the clone.
 #[derive(Clone, Default)]
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "the fields only give the clone its real size; they are never read"
+)]
 struct SpellCache {
     key: u64,
     spans: Vec<(usize, usize)>,
@@ -71,7 +88,7 @@ fn main() {
         for _ in 0..iters {
             acc = acc.wrapping_add(signature(&p, &i));
         }
-        let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        let us = t.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
         println!("  {n:>4} words: {us:>8.3} µs/call   (checksum {acc:x})");
     }
 
@@ -85,7 +102,7 @@ fn main() {
             let c2 = c.clone();
             acc += c2.memo.len() + c2.spans.len();
         }
-        let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        let us = t.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
         println!("  {n:>4} memo entries: {us:>8.3} µs/clone   (checksum {acc})");
     }
 

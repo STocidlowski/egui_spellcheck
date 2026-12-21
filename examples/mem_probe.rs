@@ -14,10 +14,28 @@
 //! Built as an `example` rather than a bench so it can be run one-config-per-
 //! process from a shell loop. It is not part of the library and pulls in
 //! `symspell_rs` only through dev-dependencies.
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "a measurement tool: it reports on stdout and prints usage errors on stderr"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a one-off measurement tool should abort loudly on a bad argument or missing procfs"
+)]
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "an RSS delta in KiB, converted to a float MiB figure for display"
+)]
 
 use spellbook::Dictionary;
-use std::hint::black_box;
-use std::time::Instant;
+use std::{
+    hint::black_box,
+    time::Instant,
+};
 
 const EN_US_AFF: &str = include_str!("../src/spell_check/dictionaries/en_US.aff");
 const EN_US_DIC: &str = include_str!("../src/spell_check/dictionaries/en_US.dic");
@@ -39,10 +57,7 @@ fn dic_words(dic: &str) -> Vec<String> {
     // spellbook's own parser does. Skipping a fixed one line would index the
     // header fragments and the count itself as words, inflating this count.
     let mut lines = dic.lines().peekable();
-    while lines
-        .peek()
-        .is_some_and(|l| l.trim_start().starts_with('#'))
-    {
+    while lines.peek().is_some_and(|l| l.trim_start().starts_with('#')) {
         lines.next();
     }
     lines.next(); // word-count line
@@ -65,6 +80,10 @@ fn main() {
     }
     let before = resident_kib().unwrap();
 
+    #[expect(
+        clippy::option_if_let_else,
+        reason = "a three-way dispatch on the mode prefix; nested `map_or_else` calls would obscure it"
+    )]
     let (label, build_ms, terms) = if let Some(pl) = mode.strip_prefix("symspell_medical_") {
         let pl: usize = pl.parse().expect("prefix_length must be a number");
         let words = dic_words(MEDICAL_DIC);
@@ -76,6 +95,10 @@ fn main() {
         }
         black_box(ss.get_dictionary_size());
         // Keep it alive until after the RSS sample below.
+        #[expect(
+            clippy::mem_forget,
+            reason = "deliberately leaked so the allocation is still resident when RSS is sampled"
+        )]
         std::mem::forget(ss);
         (
             format!("symspell medical prefix_length={pl}"),
@@ -92,6 +115,10 @@ fn main() {
             ss.create_dictionary_entry(w.clone(), 1);
         }
         black_box(ss.get_dictionary_size());
+        #[expect(
+            clippy::mem_forget,
+            reason = "deliberately leaked so the allocation is still resident when RSS is sampled"
+        )]
         std::mem::forget(ss);
         (
             format!("symspell en_US prefix_length={pl}"),
@@ -109,6 +136,10 @@ fn main() {
         let d = Dictionary::new(aff, dic).unwrap();
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         black_box(d.check("statin"));
+        #[expect(
+            clippy::mem_forget,
+            reason = "deliberately leaked so the allocation is still resident when RSS is sampled"
+        )]
         std::mem::forget(d);
         (name.to_owned(), ms, n)
     };

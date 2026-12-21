@@ -5,9 +5,17 @@
 mod dictation;
 mod spell_check;
 pub use dictation::{
-    DictationControl, DictationIntent, DictationTextEdit, DictationTextEditOutput, DictationUiState,
+    DictationControl,
+    DictationIntent,
+    DictationTextEdit,
+    DictationTextEditOutput,
+    DictationUiState,
 };
 
 pub use spell_check::{
-    DictionaryStatus, SpellCheckTextEdit, dictionary_status, prewarm, suggestions,
+    DictionaryStatus,
+    SpellCheckTextEdit,
+    dictionary_status,
+    prewarm,
+    suggestions,
 };

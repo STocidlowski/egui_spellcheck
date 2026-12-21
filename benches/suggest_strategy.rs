@@ -9,14 +9,45 @@
 //! This bench measures both sides of that switch: latency, and recall of the
 //! ground-truth word. A speedup that loses recall is not a win, so both are
 //! reported together.
+#![expect(
+    clippy::unwrap_used,
+    reason = "benchmark harness: a bundled dictionary that fails to load should abort the run loudly"
+)]
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "benchmark report: recall hit counters over a corpus of a few hundred samples cannot overflow"
+)]
+#![expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "benchmark report: sample counts converted to f64 for percentages; they are far below 2^52"
+)]
+#![expect(
+    clippy::print_stdout,
+    reason = "benchmark report: the recall table is printed for the reader"
+)]
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{
+    Criterion,
+    criterion_group,
+    criterion_main,
+};
 use spellbook::Dictionary;
-use std::hint::black_box;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    hint::black_box,
+    sync::atomic::{
+        AtomicUsize,
+        Ordering,
+    },
+};
 
 mod common;
-use common::{Sample, assert_dictionaries_sane, build_corpus, dic_words};
+use common::{
+    Sample,
+    assert_dictionaries_sane,
+    build_corpus,
+    dic_words,
+};
 
 /// Count how often each path actually fires, so the latency numbers can be read
 /// against the real fallback rate instead of an assumed one.
@@ -24,9 +55,7 @@ static NGRAM_FALLBACKS: AtomicUsize = AtomicUsize::new(0);
 static TOTAL_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
 
 fn suggest_edit_only(dict: &Dictionary, word: &str, out: &mut Vec<String>) {
-    dict.suggester()
-        .with_ngram_suggestions(false)
-        .suggest(word, out);
+    dict.suggester().with_ngram_suggestions(false).suggest(word, out);
 }
 
 /// Recall of `truth` within the top `k` suggestions, case-insensitively (the
@@ -36,13 +65,13 @@ fn hit_in(sugg: &[String], truth: &str, k: usize) -> bool {
 }
 
 fn bench_latency(c: &mut Criterion) {
+    const PER_CELL: usize = 3;
     assert_dictionaries_sane();
     let base = Dictionary::new(common::EN_US_AFF, common::EN_US_DIC).unwrap();
     let medical = Dictionary::new(common::MEDICAL_AFF, common::MEDICAL_DIC).unwrap();
     let en_words = dic_words(common::EN_US_DIC);
     let med_words = dic_words(common::MEDICAL_DIC);
 
-    const PER_CELL: usize = 3;
     let en_corpus = build_corpus(&en_words, PER_CELL, 0xD4);
     let med_corpus = build_corpus(&med_words, PER_CELL, 0xE5);
 
@@ -50,10 +79,7 @@ fn bench_latency(c: &mut Criterion) {
     group.sample_size(10);
     group.measurement_time(std::time::Duration::from_secs(5));
 
-    for (name, dict, corpus) in [
-        ("en_US", &base, &en_corpus),
-        ("medical", &medical, &med_corpus),
-    ] {
+    for (name, dict, corpus) in [("en_US", &base, &en_corpus), ("medical", &medical, &med_corpus)] {
         let words: Vec<&str> = corpus.iter().map(|s| s.typo.as_str()).collect();
         group.bench_function(format!("{name}/ngram_on_default"), |b| {
             b.iter(|| {
@@ -62,7 +88,7 @@ fn bench_latency(c: &mut Criterion) {
                     dict.suggest(black_box(w), &mut out);
                 }
                 black_box(out.len())
-            })
+            });
         });
         group.bench_function(format!("{name}/ngram_off"), |b| {
             b.iter(|| {
@@ -71,7 +97,7 @@ fn bench_latency(c: &mut Criterion) {
                     suggest_edit_only(dict, black_box(w), &mut out);
                 }
                 black_box(out.len())
-            })
+            });
         });
     }
     group.finish();
@@ -116,10 +142,10 @@ fn report_recall() {
                 if on.len() != off.len() {
                     ngram_fired += 1;
                 }
-                on1 += hit_in(&on, &s.truth, 1) as usize;
-                on8 += hit_in(&on, &s.truth, 8) as usize;
-                off1 += hit_in(&off, &s.truth, 1) as usize;
-                off8 += hit_in(&off, &s.truth, 8) as usize;
+                on1 += usize::from(hit_in(&on, &s.truth, 1));
+                on8 += usize::from(hit_in(&on, &s.truth, 8));
+                off1 += usize::from(hit_in(&off, &s.truth, 1));
+                off8 += usize::from(hit_in(&off, &s.truth, 8));
                 TOTAL_LOOKUPS.fetch_add(1, Ordering::Relaxed);
             }
             NGRAM_FALLBACKS.fetch_add(ngram_fired, Ordering::Relaxed);
@@ -141,8 +167,7 @@ fn report_recall() {
         "ngram fallback fired on {} of {} lookups ({:.1}%)",
         NGRAM_FALLBACKS.load(Ordering::Relaxed),
         TOTAL_LOOKUPS.load(Ordering::Relaxed),
-        100.0 * NGRAM_FALLBACKS.load(Ordering::Relaxed) as f64
-            / TOTAL_LOOKUPS.load(Ordering::Relaxed).max(1) as f64
+        100.0 * NGRAM_FALLBACKS.load(Ordering::Relaxed) as f64 / TOTAL_LOOKUPS.load(Ordering::Relaxed).max(1) as f64
     );
 }
 

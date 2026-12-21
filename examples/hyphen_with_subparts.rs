@@ -13,19 +13,36 @@
 //! in-memory copy of `medical.dic`) and re-runs the tokenizer comparison against
 //! it, so the decision is made against the post-fix dictionary rather than the
 //! current one.
+#![expect(clippy::print_stdout, reason = "a measurement tool: its report is the stdout output")]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a one-off measurement tool should abort loudly on a missing corpus or bad dictionary"
+)]
+#![expect(
+    clippy::string_slice,
+    reason = "slice bounds come from `char_indices`, `len_utf8` and ASCII-digit counts, so they are always char boundaries"
+)]
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "byte offsets within a line and counters bounded by the corpus size cannot overflow"
+)]
 
 use spellbook::Dictionary;
-use std::collections::{HashMap, HashSet};
-use std::io::BufRead as _;
+use std::{
+    collections::{
+        HashMap,
+        HashSet,
+    },
+    io::BufRead as _,
+};
 
 #[path = "../benches/common/mod.rs"]
 mod common;
 
 fn tokenize(text: &str, keep_hyphen: bool, digits: bool) -> Vec<String> {
     const ORDINALS: [&str; 4] = ["th", "st", "nd", "rd"];
-    let is_wc = |c: char| {
-        c.is_alphabetic() || c == '\'' || c == '\u{2019}' || (digits && c.is_ascii_digit())
-    };
+    let is_wc = |c: char| c.is_alphabetic() || c == '\'' || c == '\u{2019}' || (digits && c.is_ascii_digit());
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
     for (i, ch) in text.char_indices() {
@@ -42,12 +59,12 @@ fn tokenize(text: &str, keep_hyphen: bool, digits: bool) -> Vec<String> {
         let word = &text[s..i];
         let trim = |c: char| c == '\'' || c == '\u{2019}' || (keep_hyphen && c == '-');
         let mut trimmed = word.trim_matches(trim);
-        if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_alphabetic()) {
+        if trimmed.is_empty() || !trimmed.chars().any(char::is_alphabetic) {
             start = None;
             continue;
         }
         if digits {
-            let nd = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+            let nd = trimmed.bytes().take_while(u8::is_ascii_digit).count();
             if nd > 0 {
                 let rest = &trimmed[nd..];
                 let ord = ORDINALS
@@ -58,30 +75,27 @@ fn tokenize(text: &str, keep_hyphen: bool, digits: bool) -> Vec<String> {
                 }
             }
         }
-        if !trimmed.is_empty() && trimmed.chars().any(|c| c.is_alphabetic()) {
-            out.push(trimmed.to_string());
+        if !trimmed.is_empty() && trimmed.chars().any(char::is_alphabetic) {
+            out.push(trimmed.to_owned());
         }
         start = None;
     }
     if let Some(s) = start {
         let trim = |c: char| c == '\'' || c == '\u{2019}' || (keep_hyphen && c == '-');
         let t = text[s..].trim_matches(trim);
-        if !t.is_empty() && t.chars().any(|c| c.is_alphabetic()) {
-            out.push(t.to_string());
+        if !t.is_empty() && t.chars().any(char::is_alphabetic) {
+            out.push(t.to_owned());
         }
     }
     out
 }
 
 fn main() {
-    let path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "/tmp/corpus.txt".into());
-    let corpus: Vec<String> =
-        std::io::BufReader::new(std::fs::File::open(&path).expect("no corpus"))
-            .lines()
-            .map(|l| l.unwrap())
-            .collect();
+    let path = std::env::args().nth(1).unwrap_or_else(|| "/tmp/corpus.txt".into());
+    let corpus: Vec<String> = std::io::BufReader::new(std::fs::File::open(&path).expect("no corpus"))
+        .lines()
+        .map(|l| l.unwrap())
+        .collect();
 
     let en = Dictionary::new(common::EN_US_AFF, common::EN_US_DIC).unwrap();
 
@@ -95,16 +109,20 @@ fn main() {
         let w = line.split('/').next().unwrap_or("").trim();
         if w.contains('-') {
             for p in w.split('-') {
-                if p.chars().count() >= 2 && p.chars().all(|c| c.is_alphabetic()) {
-                    extra.insert(p.to_string());
+                if p.chars().count() >= 2 && p.chars().all(char::is_alphabetic) {
+                    extra.insert(p.to_owned());
                 }
             }
         }
     }
     let mut lines: Vec<String> = common::dic_entry_lines(common::MEDICAL_DIC)
-        .map(str::to_string)
+        .map(str::to_owned)
         .collect();
     let before = lines.len();
+    #[expect(
+        clippy::iter_over_hash_type,
+        reason = "the order of appended dictionary entries does not affect lookups"
+    )]
     for p in &extra {
         lines.push(p.clone());
     }
@@ -131,27 +149,20 @@ fn main() {
             let mut flagged = 0usize;
             for line in &corpus {
                 for t in tokenize(line, keep, digits) {
-                    let ok = match memo.get(&t) {
-                        Some(&k) => k,
-                        None => {
-                            let mut k = en.check(&t) || med.check(&t);
-                            if !k && parts && t.contains('-') {
-                                let ps: Vec<&str> =
-                                    t.split('-').filter(|p| !p.is_empty()).collect();
-                                k = ps.len() >= 2 && ps.iter().all(|p| en.check(p) || med.check(p));
-                            }
-                            if !k && letters_fb && t.chars().any(|c| c.is_ascii_digit()) {
-                                let l: String = t
-                                    .chars()
-                                    .filter(|c| !c.is_ascii_digit() && *c != '-')
-                                    .collect();
-                                k = !l.is_empty()
-                                    && l.chars().all(|c| c.is_alphabetic())
-                                    && (en.check(&l) || med.check(&l));
-                            }
-                            memo.insert(t.clone(), k);
-                            k
+                    let ok = if let Some(&k) = memo.get(&t) {
+                        k
+                    } else {
+                        let mut k = en.check(&t) || med.check(&t);
+                        if !k && parts && t.contains('-') {
+                            let ps: Vec<&str> = t.split('-').filter(|p| !p.is_empty()).collect();
+                            k = ps.len() >= 2 && ps.iter().all(|p| en.check(p) || med.check(p));
                         }
+                        if !k && letters_fb && t.chars().any(|c| c.is_ascii_digit()) {
+                            let l: String = t.chars().filter(|c| !c.is_ascii_digit() && *c != '-').collect();
+                            k = !l.is_empty() && l.chars().all(char::is_alphabetic) && (en.check(&l) || med.check(&l));
+                        }
+                        memo.insert(t, k);
+                        k
                     };
                     if !ok {
                         flagged += 1;
@@ -159,8 +170,7 @@ fn main() {
                 }
             }
             println!(
-                "  keep_hyphen={:<5} digits={:<5} parts={:<5} letters={:<5} flagged={flagged}",
-                keep, digits, parts, letters_fb
+                "  keep_hyphen={keep:<5} digits={digits:<5} parts={parts:<5} letters={letters_fb:<5} flagged={flagged}"
             );
         }
     }

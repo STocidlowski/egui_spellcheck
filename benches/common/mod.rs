@@ -19,13 +19,8 @@ pub const MEDICAL_AFF: &str = include_str!("../../src/spell_check/dictionaries/m
 pub const MEDICAL_DIC: &str = include_str!("../../src/spell_check/dictionaries/medical.dic");
 
 /// Word-length buckets used to bucket the corpus. Chosen to match the shape of
-/// the two dictionaries (en_US peaks at 5-8 chars, medical at 9-12).
-pub const BUCKETS: [(&str, usize, usize); 4] = [
-    ("1-4", 1, 4),
-    ("5-8", 5, 8),
-    ("9-12", 9, 12),
-    ("13+", 13, usize::MAX),
-];
+/// the two dictionaries (`en_US` peaks at 5-8 chars, medical at 9-12).
+pub const BUCKETS: [(&str, usize, usize); 4] = [("1-4", 1, 4), ("5-8", 5, 8), ("9-12", 9, 12), ("13+", 13, usize::MAX)];
 
 /// The four typo classes we care about. Transposition is listed first because it
 /// is the single most common real-world typing error and the class where a
@@ -38,16 +33,12 @@ pub const TYPO_CLASSES: [&str; 4] = ["transposition", "deletion", "substitution"
 pub struct Rng(u64);
 
 impl Rng {
-    pub fn new(seed: u64) -> Self {
+    pub const fn new(seed: u64) -> Self {
         // xorshift must never be seeded with 0 (it would stay 0 forever).
-        Self(if seed == 0 {
-            0x9E37_79B9_7F4A_7C15
-        } else {
-            seed
-        })
+        Self(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed })
     }
 
-    pub fn next_u64(&mut self) -> u64 {
+    pub const fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x << 13;
         x ^= x >> 7;
@@ -59,10 +50,29 @@ impl Rng {
     /// Uniform-ish `usize` in `[0, n)`. Modulo bias is irrelevant here (n is tiny
     /// compared to 2^64) and avoiding a dependency is worth more than perfect
     /// uniformity in a benchmark corpus.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n` is 0: an empty range has no value to return.
     pub fn below(&mut self, n: usize) -> usize {
-        (self.next_u64() % (n as u64)) as usize
+        // `usize` -> `u64` is lossless on every supported target, and the result
+        // is `< n`, so it always fits back into `usize`.
+        let n64 = u64::try_from(n).unwrap_or(u64::MAX);
+        let r = self.next_u64().checked_rem(n64);
+        assert!(r.is_some(), "Rng::below(0): empty range");
+        r.and_then(|r| usize::try_from(r).ok()).unwrap_or(0)
+    }
+
+    /// A random lowercase ASCII letter (one `below(26)` draw).
+    fn letter(&mut self) -> char {
+        LOWERCASE
+            .get(self.below(LOWERCASE.len()))
+            .map_or('a', |&b| char::from(b))
     }
 }
+
+/// The alphabet `Rng::letter` draws from, in the same order as `b'a' + k`.
+const LOWERCASE: &[u8; 26] = b"abcdefghijklmnopqrstuvwxyz";
 
 /// One corpus entry: a dictionary word, a misspelling of it, and metadata.
 pub struct Sample {
@@ -85,10 +95,7 @@ pub struct Sample {
 /// `spell_check::dic_entry_lines` in the library.
 pub fn dic_entry_lines(dic: &str) -> impl Iterator<Item = &str> {
     let mut lines = dic.lines().peekable();
-    while lines
-        .peek()
-        .is_some_and(|l| l.trim_start().starts_with('#'))
-    {
+    while lines.peek().is_some_and(|l| l.trim_start().starts_with('#')) {
         lines.next();
     }
     lines.next(); // the word-count line
@@ -118,6 +125,10 @@ fn bucket_of(len: usize) -> &'static str {
 /// Apply `class` to `word`, returning `None` when the word is too short for that
 /// mutation to be meaningful (e.g. you cannot transpose a 2-char word in a way
 /// that produces a distinct string).
+#[expect(
+    clippy::unreachable,
+    reason = "an unknown typo class is a typo in the caller's class list; failing loudly beats silently building a smaller corpus"
+)]
 fn mutate(word: &str, class: &str, rng: &mut Rng) -> Option<String> {
     let chars: Vec<char> = word.chars().collect();
     let n = chars.len();
@@ -133,8 +144,9 @@ fn mutate(word: &str, class: &str, rng: &mut Rng) -> Option<String> {
             // Swap a random adjacent pair away from the first character, so the
             // typo does not also change the word's initial letter (which would
             // make it a different error class in practice).
-            let i = 1 + rng.below(n - 2);
-            out.swap(i, i + 1);
+            // `n >= 3` here, so `i` is in `1..n-1` and `i + 1 < n`.
+            let i = rng.below(n.saturating_sub(2)).saturating_add(1);
+            out.swap(i, i.saturating_add(1));
         }
         "deletion" => {
             let i = rng.below(n);
@@ -142,29 +154,31 @@ fn mutate(word: &str, class: &str, rng: &mut Rng) -> Option<String> {
         }
         "substitution" => {
             let i = rng.below(n);
+            let orig = *chars.get(i)?;
             // Replace with a *different* letter, else the "typo" is the word.
             let mut c = loop {
-                let c = (b'a' + rng.below(26) as u8) as char;
-                if c != chars[i] {
+                let c = rng.letter();
+                if c != orig {
                     break c;
                 }
             };
             // Preserve the original's case so we do not accidentally introduce a
             // case error on top of the letter error.
-            if chars[i].is_ascii_uppercase() {
+            if orig.is_ascii_uppercase() {
                 c = c.to_ascii_uppercase();
             }
-            out[i] = c;
+            *out.get_mut(i)? = c;
         }
         "insertion" => {
             let i = rng.below(n);
+            let orig = *chars.get(i)?;
             let mut c = loop {
-                let c = (b'a' + rng.below(26) as u8) as char;
-                if c != chars[i] {
+                let c = rng.letter();
+                if c != orig {
                     break c;
                 }
             };
-            if chars[i].is_ascii_uppercase() {
+            if orig.is_ascii_uppercase() {
                 c = c.to_ascii_uppercase();
             }
             out.insert(i, c);
@@ -197,23 +211,26 @@ pub fn build_corpus(words: &[String], per_cell: usize, seed: u64) -> Vec<Sample>
             let mut made = 0usize;
             // Stride across the pool; `+1` guards against a pool smaller than
             // the stride so we never divide by zero.
-            let stride = (pool.len() / per_cell.max(1)).max(1);
+            let stride = pool.len().checked_div(per_cell.max(1)).unwrap_or(0).max(1);
             let mut idx = rng.below(pool.len());
             // Bound the attempts so a bucket full of too-short words cannot spin.
-            for _ in 0..(per_cell * 20).max(40) {
+            for _ in 0..per_cell.saturating_mul(20).max(40) {
                 if made >= per_cell {
                     break;
                 }
-                let word = &pool[idx % pool.len()];
-                idx += stride;
+                // `pool` is non-empty (checked above), so the index is in range.
+                let Some(&word) = idx.checked_rem(pool.len()).and_then(|j| pool.get(j)) else {
+                    break;
+                };
+                idx = idx.saturating_add(stride);
                 if let Some(typo) = mutate(word, class, &mut rng) {
                     out.push(Sample {
-                        truth: word.to_string(),
+                        truth: word.clone(),
                         typo,
                         class,
                         bucket,
                     });
-                    made += 1;
+                    made = made.saturating_add(1);
                 }
             }
         }
@@ -255,8 +272,5 @@ pub fn assert_dictionaries_sane() {
         "medical.dic looks truncated: {} lines",
         MEDICAL_DIC.lines().count()
     );
-    assert!(
-        Path::new("Cargo.toml").exists(),
-        "benches must run from the crate root"
-    );
+    assert!(Path::new("Cargo.toml").exists(), "benches must run from the crate root");
 }

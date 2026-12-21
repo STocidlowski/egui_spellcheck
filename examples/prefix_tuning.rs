@@ -1,21 +1,39 @@
 //! `prefix_length` tradeoff for the hybrid suggestion path: RSS + build time +
 //! recall, per setting, each measured in a fresh process for the memory half.
 //!
-//! SymSpell precomputes all deletes of each term's first `prefix_length`
+//! `SymSpell` precomputes all deletes of each term's first `prefix_length`
 //! characters. Larger prefixes index more of the word (better recall on long
 //! terms) at superlinear memory cost. The docs recommend 5..7.
 //!
 //! Memory is measured one-config-per-process here, because glibc does not return
 //! freed pages: measuring 5, 6, 7 in one process reports the same number for all
 //! three (which is exactly what an earlier version of this measurement did).
+#![expect(clippy::print_stdout, reason = "a measurement tool: its report is the stdout output")]
+#![expect(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "a one-off measurement tool should abort loudly on a bad dictionary, a NaN timing or an empty corpus"
+)]
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "RSS deltas and hit counts converted to floats for display"
+)]
 
 use spellbook::Dictionary;
-use std::hint::black_box;
-use std::time::Instant;
+use std::{
+    hint::black_box,
+    time::Instant,
+};
 
 #[path = "../benches/common/mod.rs"]
 mod common;
-use common::{Sample, build_corpus, dic_words};
+use common::{
+    Sample,
+    build_corpus,
+    dic_words,
+};
 
 fn resident_kib() -> u64 {
     std::fs::read_to_string("/proc/self/status")
@@ -37,9 +55,7 @@ fn build(words: &[String], pl: usize) -> symspell_rs::SymSpell {
 }
 
 fn suggest_edit_only(dict: &Dictionary, word: &str, out: &mut Vec<String>) {
-    dict.suggester()
-        .with_ngram_suggestions(false)
-        .suggest(word, out);
+    dict.suggester().with_ngram_suggestions(false).suggest(word, out);
 }
 
 fn hit(sugg: &[String], truth: &str, k: usize) -> bool {
@@ -50,10 +66,7 @@ fn main() {
     let which = std::env::args().nth(1).unwrap_or_else(|| "medical".into());
     // One prefix_length per process: glibc never returns freed pages, so a
     // second config in the same process would report the first one's RSS.
-    let pl: usize = std::env::args()
-        .nth(2)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(7);
+    let pl: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(7);
     let (aff, dic) = if which == "en_US" {
         (common::EN_US_AFF, common::EN_US_DIC)
     } else {
@@ -63,11 +76,7 @@ fn main() {
     let words = dic_words(dic);
     let corpus: Vec<Sample> = build_corpus(&words, 50, 0x9A7);
 
-    println!(
-        "# {which}: {} terms, {} typo samples",
-        words.len(),
-        corpus.len()
-    );
+    println!("# {which}: {} terms, {} typo samples", words.len(), corpus.len());
     println!(
         "{:<5} {:>10} {:>12} {:>10} {:>10}",
         "pl", "RSS_MiB", "build_ms", "recall@8", "p50_us"
@@ -88,19 +97,12 @@ fn main() {
         let t0 = Instant::now();
         suggest_edit_only(&dict, &s.typo, &mut out);
         if out.is_empty() {
-            for x in ss.lookup(
-                &s.typo,
-                symspell_rs::Verbosity::Closest,
-                2,
-                &None,
-                Some(8),
-                false,
-            ) {
+            for x in ss.lookup(&s.typo, symspell_rs::Verbosity::Closest, 2, &None, Some(8), false) {
                 out.push(x.term);
             }
         }
         times.push(t0.elapsed().as_secs_f64() * 1e6);
-        hits += hit(&out, &s.truth, 8) as usize;
+        hits += usize::from(hit(&out, &s.truth, 8));
         out.clear();
     }
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());

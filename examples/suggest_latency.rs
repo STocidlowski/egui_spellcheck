@@ -7,22 +7,45 @@
 //!
 //! Each row is one implementation over the same corpus; the corpus is printed so
 //! the numbers can be reproduced exactly.
+#![expect(clippy::print_stdout, reason = "a measurement tool: its report is the stdout output")]
+#![expect(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "a one-off measurement tool should abort loudly on a bad dictionary, a NaN timing or an empty corpus"
+)]
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "counts bounded by the corpus size, converted to floats for averages and to a rank index for percentiles"
+)]
+#![expect(
+    clippy::too_many_lines,
+    reason = "a linear measurement script; splitting `main` would not make it clearer"
+)]
 
 use spellbook::Dictionary;
-use std::hint::black_box;
-use std::time::Instant;
+use std::{
+    hint::black_box,
+    time::Instant,
+};
 
 // Examples and benches cannot share a module implicitly, so the corpus helpers
 // are pulled in by path rather than duplicated (a divergent corpus would make
 // the two sets of numbers incomparable).
 #[path = "../benches/common/mod.rs"]
 mod common;
-use common::{Sample, assert_dictionaries_sane, build_corpus, dic_words};
+use common::{
+    Sample,
+    assert_dictionaries_sane,
+    build_corpus,
+    dic_words,
+};
 
 fn suggest_edit_only(dict: &Dictionary, word: &str, out: &mut Vec<String>) {
-    dict.suggester()
-        .with_ngram_suggestions(false)
-        .suggest(word, out);
+    dict.suggester().with_ngram_suggestions(false).suggest(word, out);
 }
 
 fn build_symspell(words: &[String], prefix_length: usize) -> symspell_rs::SymSpell {
@@ -83,6 +106,8 @@ fn report(label: &str, mut times: Vec<f64>) {
 }
 
 fn main() {
+    // A corpus large enough for a p99 to mean something: 100 per cell.
+    const PER_CELL: usize = 100;
     assert_dictionaries_sane();
     let base = Dictionary::new(common::EN_US_AFF, common::EN_US_DIC).unwrap();
     let med = Dictionary::new(common::MEDICAL_AFF, common::MEDICAL_DIC).unwrap();
@@ -90,8 +115,6 @@ fn main() {
     let med_words = dic_words(common::MEDICAL_DIC);
     let ss_med = build_symspell(&med_words, 7);
 
-    // A corpus large enough for a p99 to mean something: 100 per cell.
-    const PER_CELL: usize = 100;
     let en_corpus = build_corpus(&en_words, PER_CELL, 0xD4);
     let med_corpus = build_corpus(&med_words, PER_CELL, 0xE5);
     println!(
@@ -167,14 +190,7 @@ fn main() {
         let t0 = Instant::now();
         suggest_edit_only(&base, &s.typo, &mut warm);
         if warm.is_empty() {
-            for x in ss_med.lookup(
-                &s.typo,
-                symspell_rs::Verbosity::Closest,
-                2,
-                &None,
-                Some(8),
-                false,
-            ) {
+            for x in ss_med.lookup(&s.typo, symspell_rs::Verbosity::Closest, 2, &None, Some(8), false) {
                 warm.push(x.term);
             }
         }

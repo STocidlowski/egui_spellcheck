@@ -34,8 +34,9 @@ policy is an explicit **deny-list** of the noise families found by scanning all
 Two rules are deliberately narrower than they could be, because the shape collides
 with real terms:
 
-* **The ICD-10 rule is provenance-aware** (`from_icd10cm=` kwarg, set from
-  `concept.SAB == "ICD10CM"`). `^[A-TV-Z][0-9]{2,3}$` is also the shape of `B12`,
+* **The ICD-10 rule is provenance-aware** (`from_icd10cm=` kwarg, set for
+  every description read from the CDC/NCHS file by `load_icd10cm_words`, and
+  from `concept.SAB == "ICD10CM"` in a private build that reads the UMLS copy). `^[A-TV-Z][0-9]{2,3}$` is also the shape of `B12`,
   `B6` (vitamins), `C18`, `C19` (complement components, cytokeratin genes),
   `T11`, `T12` (thyroid receptors), `Q10` (congenital hypothyroidism screening).
   A shape-only rule removes 139 real entries to remove 139 codes.

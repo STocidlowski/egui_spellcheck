@@ -142,6 +142,31 @@ def test_is_relevant_language_and_suppress():
     assert is_relevant(parse_line(SUPPRESSED), included_sab=set()) is False
 
 
+def test_obsolete_rxnorm_brand_names_are_kept():
+    # RxNorm obsoletes a brand when it leaves the market; the name is still a
+    # correct spelling that clinicians write. Only RXNORM + BN + obsolete (O)
+    # is let through; every other suppressed row stays dropped.
+    def row(sab, tty, suppress, name="Vioxx"):
+        return f"C0000001|ENG|P|L1|PF|S1|Y|A1||1||{sab}|{tty}|1|{name}|0|{suppress}|256|"
+
+    obsolete_brand = parse_line(row("RXNORM", "BN", "O"))
+    assert obsolete_brand is not None and obsolete_brand.SUPPRESS == UMLSSuppresssFlag.O
+    assert is_relevant(obsolete_brand) is True
+    assert is_relevant(obsolete_brand, keep_obsolete_brands=False) is False
+    # Obsolete, but not a brand name.
+    assert is_relevant(parse_line(row("RXNORM", "SCD", "O"))) is False
+    # A brand name suppressed by an editor rather than obsoleted.
+    assert is_relevant(parse_line(row("RXNORM", "BN", "E"))) is False
+    assert is_relevant(parse_line(row("RXNORM", "BN", "Y"))) is False
+    # An obsolete brand-typed row from another source.
+    assert is_relevant(parse_line(row("MMSL", "BN", "O")), included_sab=set()) is False
+    # A current brand is unaffected either way.
+    assert is_relevant(parse_line(row("RXNORM", "BN", "N")), keep_obsolete_brands=False) is True
+    words = build_word_set([obsolete_brand])
+    assert "Vioxx" in words, words
+    assert build_word_set([obsolete_brand], keep_obsolete_brands=False) == set()
+
+
 def test_is_relevant_sab_filter():
     # By default only the freely redistributable sources (FREE_SAB) are kept.
     snomed = parse_line(SNOMED_SAMPLE)
@@ -708,6 +733,7 @@ def test_dedup_cannot_silently_noop():
         from main import generate
 
         dic, _ = generate(
+        allow_restricted_sources=True,  # pipeline test, not a public build
             umls_location=tmp, output_dir=out, exclude_dic=EN_US_DIC,
             exclude_aff=EN_US_AFF, mrsty_file=None, ensure_must_have=False,
             stamp_provenance=False,
@@ -720,6 +746,7 @@ def test_dedup_cannot_silently_noop():
             for ln in open(dic, encoding="utf-8").read().splitlines()[1:]
         }
         dic2, _ = generate(
+        allow_restricted_sources=True,  # pipeline test, not a public build
             umls_location=tmp, output_dir=out, exclude_dic="",
             mrsty_file=None, ensure_must_have=False, stamp_provenance=False,
         )
@@ -740,6 +767,7 @@ def test_generate_fails_fast_on_missing_reference():
     raised = False
     try:
         generate(
+        allow_restricted_sources=True,  # pipeline test, not a public build
             umls_location=tempfile.gettempdir(),
             mrconso_file="does-not-exist.rrf",
             output_dir=tempfile.gettempdir(),
@@ -1137,6 +1165,7 @@ def test_generate_carries_flags_onto_lowercase_twins():
         with open(mrconso, "w", encoding="utf-8", newline=chr(10)) as fh:
             fh.write(chr(10).join(rows) + chr(10))
         dic, _ = generate(
+        allow_restricted_sources=True,  # pipeline test, not a public build
             umls_location=tmp, output_dir=os.path.join(tmp, "out"),
             exclude_dic="", mrsty_file=None, ensure_must_have=False,
             stamp_provenance=False,
@@ -1167,12 +1196,14 @@ def test_generate_decapitalises_by_default():
             fh.write(chr(10).join(rows) + chr(10))
         out = os.path.join(tmp, "out")
         dic, _ = generate(
+        allow_restricted_sources=True,  # pipeline test, not a public build
             umls_location=tmp, output_dir=out, exclude_dic="",
             mrsty_file=None, ensure_must_have=False, stamp_provenance=False,
         )
         words = {ln.split("/")[0] for ln in open(dic, encoding="utf-8").read().splitlines()[1:]}
         assert "eclampsia" in words and "Eclampsia" not in words
         dic2, _ = generate(
+        allow_restricted_sources=True,  # pipeline test, not a public build
             umls_location=tmp, output_dir=out, exclude_dic="",
             mrsty_file=None, ensure_must_have=False, stamp_provenance=False,
             decapitalise=False,
@@ -1374,6 +1405,7 @@ def test_provenance_is_written_by_generate(tmp_dir=None):
         from main import generate
 
         generate(
+        allow_restricted_sources=True,  # pipeline test, not a public build
             umls_location=tempfile.gettempdir(),
             mrconso_file="does-not-exist.rrf",
             output_dir=tmp,
@@ -1386,6 +1418,7 @@ def test_provenance_is_written_by_generate(tmp_dir=None):
         assert first.startswith("# medical.dic")
         assert "# UMLS release:" in first
         generate(
+        allow_restricted_sources=True,  # pipeline test, not a public build
             umls_location=tempfile.gettempdir(),
             mrconso_file="does-not-exist.rrf",
             output_dir=tmp,
@@ -1540,47 +1573,300 @@ def test_lower_map_prefers_capitalised_removal_target():
     assert _lower_map(["HBS", "Hbs"]) == {"hbs": "HBS"}
 
 
-def test_icd10cm_source_is_rejected_not_ignored():
-    # --icd10cm-source used to be accepted and silently dropped, which let someone
-    # pass it believing the ICD-10-CM licensing question was resolved.
-    import subprocess
-    import sys
+def _write(path, text):
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
 
-    from main import _parse_args
 
-    here = os.path.dirname(os.path.abspath(__file__))
+# One current SRL-0 source, one current restricted source, and a superseded
+# (CURVER=N) row for the SRL-0 source carrying a different level, which must be
+# ignored. Fields: 4 = RSAB, 14 = SRL, 22 = CURVER.
+_MRSAB_SAMPLE = (
+    "C1|C1|RXNORM_25AB|RXNORM|RxNorm|RXNORM|25AB|||2026AA||X|X|0|1|1||||ENG|UTF-8|Y|Y|RXNORM|cite|\n"
+    "C2|C2|RXNORM_24AB|RXNORM|RxNorm|RXNORM|24AB|||2025AA||X|X|9|1|1||||ENG|UTF-8|N|Y|RXNORM|cite|\n"
+    "C3|C3|ICD10CM_2027|ICD10CM|ICD-10-CM|ICD10CM|2027|||2026AA||X|X|4|1|1||||ENG|UTF-8|Y|Y|ICD10CM|cite|\n"
+)
 
-    # In-process: argument parsing itself must refuse, not hand back a namespace.
-    try:
-        _parse_args(["--icd10cm-source", "/tmp/icd10cm.xml"])
-    except SystemExit as exc:
-        assert exc.code != 0, "parser.error must exit non-zero"
-    else:
-        raise AssertionError("--icd10cm-source was accepted; it must be rejected")
 
-    # And the real CLI must fail before doing any work, with an explanation.
-    proc = subprocess.run(
-        [sys.executable, os.path.join(here, "main.py"),
-         "--icd10cm-source", "/tmp/icd10cm.xml"],
-        capture_output=True, cwd=here,
+def test_source_restriction_levels_are_read_from_mrsab():
+    from main import load_source_restriction_levels
+
+    with tempfile.TemporaryDirectory() as tmp:
+        _write(os.path.join(tmp, "MRSAB.RRF"), _MRSAB_SAMPLE)
+        assert load_source_restriction_levels(tmp) == {"RXNORM": "0", "ICD10CM": "4"}
+    # No MRSAB.RRF means the level cannot be checked; that must not read as "ok".
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            load_source_restriction_levels(tmp)
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError("a missing MRSAB.RRF must be an error")
+
+
+def test_restricted_sources_are_refused_for_a_public_build():
+    from main import SourceRestrictionError, check_source_restriction_levels
+
+    levels = {"RXNORM": "0", "ICD10CM": "4", "HPO": "0"}
+    check_source_restriction_levels({"RXNORM"}, levels)
+    check_source_restriction_levels(set(), levels)
+    for bad in ({"RXNORM", "ICD10CM"}, {"NOT_IN_MRSAB"}):
+        try:
+            check_source_restriction_levels(bad, levels)
+        except SourceRestrictionError as exc:
+            for sab in bad - {"RXNORM"}:
+                assert sab in str(exc), exc
+        else:
+            raise AssertionError(f"{bad} must be refused")
+
+
+def test_default_sources_exclude_umls_icd10cm():
+    # The public build's UMLS sources, both restriction level 0. ICD-10-CM
+    # comes from CDC/NCHS through --icd10cm-source, never from MRCONSO.
+    assert FREE_SAB == {"RXNORM", "HPO"}
+    assert "ICD10CM" not in INCLUDED_SAB
+
+
+def test_near_miss_obsolete_brands_are_dropped():
+    from main import _is_one_edit_apart, drop_near_miss_words
+
+    # One substitution, insertion, deletion, adjacent swap; not two edits.
+    assert _is_one_edit_apart("benzoyl", "benzoul")
+    assert _is_one_edit_apart("azithromycin", "azinthromycin")
+    assert _is_one_edit_apart("carisoprodol", "arisoprodol")
+    assert _is_one_edit_apart("benzoyl", "benozyl")
+    assert not _is_one_edit_apart("benzoyl", "benzoyl")
+    assert not _is_one_edit_apart("vioxx", "viagra")
+    assert not _is_one_edit_apart("abcd", "badc")
+
+    accepted = {"azithromycin", "Carisoprodol", "benzoyl", "extra", "Vioxx"}
+    kept, dropped = drop_near_miss_words(
+        {"Azinthromycin", "Arisoprodol", "Benozyl", "Bextra", "Darvon", "vioxx"}, accepted
     )
-    assert proc.returncode != 0, "the flag must not be accepted silently"
-    err = proc.stderr.decode()
-    assert "icd10cm-source" in err, err
-    assert "not implemented" in err.lower(), err
-    # It must refuse up-front, not after streaming MRCONSO for ~3 minutes.
-    assert "Parsing" not in proc.stdout.decode(), proc.stdout
+    assert kept == {"Darvon", "vioxx"}, kept          # vioxx: same word, other casing
+    assert dropped == {
+        "Azinthromycin": "azithromycin",
+        "Arisoprodol": "carisoprodol",
+        "Benozyl": "benzoyl",
+        "Bextra": "extra",
+    }, dropped
+    # Candidates are not screened against each other.
+    kept, dropped = drop_near_miss_words({"Zzbrandone", "Zzbrandona"}, {"unrelated"})
+    assert kept == {"Zzbrandone", "Zzbrandona"} and not dropped
 
 
-def test_icd10cm_source_absent_still_parses():
-    # The default (omitted) path must keep working - the rejection targets the
-    # flag's use, not every parse.
+def test_build_word_set_reports_obsolete_brand_only_words():
+    def row(tty, suppress, name):
+        return f"C0000001|ENG|P|L1|PF|S1|Y|A1||1||RXNORM|{tty}|1|{name}|0|{suppress}|256|"
+
+    only: set = set()
+    words = build_word_set(
+        [
+            parse_line(row("BN", "O", "Vioxx Oldbrandzz")),
+            parse_line(row("BN", "N", "Vioxx")),  # also current, so not "only obsolete"
+            parse_line(row("IN", "N", "rofecoxib")),
+        ],
+        obsolete_brand_only=only,
+    )
+    assert {"Vioxx", "Oldbrandzz", "rofecoxib"} <= words, words
+    assert only == {"Oldbrandzz"}, only
+
+
+def test_generate_drops_near_miss_obsolete_brands_end_to_end():
+    from main import generate
+
+    def row(tty, suppress, name):
+        return f"C0000001|ENG|P|L1|PF|S1|Y|A1||1||RXNORM|{tty}|1|{name}|0|{suppress}|256|"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        _write(
+            os.path.join(tmp, "MRCONSO.RRF"),
+            "\n".join(
+                [
+                    row("IN", "N", "zzithromycin"),
+                    row("BN", "O", "Zzinthromycin"),   # one edit from the ingredient
+                    row("BN", "O", "Zzithromycim-Plus"),  # ...and so is this one's sub-part
+                    row("BN", "O", "Qqdarvonzz"),      # nothing nearby
+                ]
+            )
+            + "\n",
+        )
+
+        def entries(**kwargs):
+            out = os.path.join(tmp, "out")
+            kwargs.setdefault("exclude_dic", None)
+            dic, _ = generate(
+                umls_location=tmp, output_dir=out, exclude_aff=None,
+                mrsty_file=None, ensure_must_have=False, stamp_provenance=False,
+                allow_restricted_sources=True, **kwargs,
+            )
+            with open(dic, encoding="utf-8") as handle:
+                return {line.strip().split("/")[0].lower() for line in handle}
+
+        # With no reference dictionary there is nothing to screen against, so
+        # the screen is skipped rather than half-applied.
+        assert "zzinthromycin" in entries()
+        ref_dic = os.path.join(tmp, "ref.dic")
+        _write(ref_dic, "1\nplaceholderword\n")
+        screened = entries(exclude_dic=ref_dic)
+        assert "zzithromycin" in screened and "qqdarvonzz" in screened, screened
+        assert "zzinthromycin" not in screened, screened
+        # The sub-part of an obsolete hyphenated brand is screened as well: it is
+        # the form the tokenizer looks up.
+        assert "zzithromycim" not in screened, screened
+        kept_all = entries(exclude_dic=ref_dic, drop_brand_near_misses=False)
+        assert "zzinthromycin" in kept_all and "zzithromycim" in kept_all, kept_all
+
+
+def test_generate_refuses_a_restricted_source_before_reading_mrconso():
+    from main import SourceRestrictionError, generate
+
+    with tempfile.TemporaryDirectory() as tmp:
+        _write(os.path.join(tmp, "MRSAB.RRF"), _MRSAB_SAMPLE)
+        # No MRCONSO.RRF exists: reaching the parser would raise a different
+        # error, so this also proves the refusal comes first.
+        try:
+            generate(
+                umls_location=tmp,
+                output_dir=tmp,
+                included_sab={"RXNORM", "ICD10CM"},
+                mrsty_file=None,
+            )
+        except SourceRestrictionError as exc:
+            assert "ICD10CM (SRL 4)" in str(exc), exc
+        else:
+            raise AssertionError("ICD10CM from UMLS must be refused")
+
+
+_ICD_TABULAR_SAMPLE = """<?xml version="1.0" encoding="utf-8"?>
+<ICD10CM.tabular>
+  <version>2027</version>
+  <introduction><introSection type="instruction"><note>Zzintroword</note></introSection></introduction>
+  <chapter>
+    <name>1</name>
+    <desc>Certain infectious and parasitic diseases (A00-B99)</desc>
+    <section id="A00-A09">
+      <desc>Intestinal infectious diseases (A00-A09)</desc>
+      <diag>
+        <name>A00</name>
+        <desc>Cholera</desc>
+        <includes><note>Zzincludesword</note></includes>
+        <excludes1><note>Zzexcludedword (K52.9)</note></excludes1>
+        <diag>
+          <name>A00.0</name>
+          <desc>Cholera due to Vibrio cholerae 01, biovar cholerae</desc>
+          <inclusionTerm><note>Classical zzinclusionword</note></inclusionTerm>
+          <inclusionTerm><note>pulmonary zzmycetoma (J4B)</note></inclusionTerm>
+          <inclusionTerm><note>zzperitoneal disease (K65-K68, K6A) (S00.-)</note></inclusionTerm>
+          <codeAlso><note>Zzcodealsoword</note></codeAlso>
+        </diag>
+      </diag>
+    </section>
+  </chapter>
+</ICD10CM.tabular>
+"""
+
+
+def test_icd10cm_tabular_xml_yields_descriptions_and_inclusion_terms_only():
+    from main import detect_icd10cm_release, iter_icd10cm_descriptions, load_icd10cm_words
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "icd10cm-tabular_-2027.xml")
+        _write(path, _ICD_TABULAR_SAMPLE)
+        texts = list(iter_icd10cm_descriptions(path))
+        assert "Cholera" in texts
+        assert "Cholera due to Vibrio cholerae 01, biovar cholerae" in texts
+        # Parenthesised code references are pointers, not vocabulary, including
+        # the letter-in-third-place categories the code-shape rule cannot see.
+        assert "Certain infectious and parasitic diseases" in texts, texts
+        assert "pulmonary zzmycetoma" in texts and "zzperitoneal disease" in texts, texts
+        assert "Classical zzinclusionword" in texts
+        assert "Zzincludesword" in texts
+        # Notes that point at other codes, and introduction prose, are not
+        # vocabulary for the code they sit under.
+        joined = " ".join(texts)
+        for absent in ("Zzexcludedword", "Zzcodealsoword", "Zzintroword"):
+            assert absent not in joined, texts
+        words = load_icd10cm_words(path)
+        assert {"Cholera", "Vibrio", "cholerae", "biovar", "zzinclusionword"} <= words, words
+        # Code ranges and codes never become words.
+        assert not any(w.startswith("A00") or w == "B99" for w in words), words
+        assert not {"J4B", "K6A", "K65", "K68"} & {w.upper() for w in words}, words
+        assert detect_icd10cm_release(path) == "2027"
+
+
+def test_icd10cm_order_file_yields_long_descriptions():
+    from main import detect_icd10cm_release, iter_icd10cm_descriptions
+
+    def row(order, code, header, short, long):
+        return f"{order:05d} {code:<7} {header} {short:<60} {long}\n"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "icd10cm-order-2027.txt")
+        _write(
+            path,
+            row(1, "A00", 0, "Cholera", "Cholera")
+            + row(2, "A000", 1, "Cholera due to Vibrio cholerae 01, biovar cholerae",
+                  "Cholera due to Vibrio cholerae 01, biovar cholerae")
+            + row(3, "S52011A", 1, "Torus fx upper end of right ulna, init",
+                  "Torus fracture of upper end of right ulna, initial encounter for closed fracture"),
+        )
+        assert list(iter_icd10cm_descriptions(path)) == [
+            "Cholera",
+            "Cholera due to Vibrio cholerae 01, biovar cholerae",
+            "Torus fracture of upper end of right ulna, initial encounter for closed fracture",
+        ]
+        assert detect_icd10cm_release(path) == "2027"
+
+
+def test_icd10cm_source_must_be_a_recognised_non_empty_file():
+    from main import iter_icd10cm_descriptions, load_icd10cm_words
+
+    with tempfile.TemporaryDirectory() as tmp:
+        other = os.path.join(tmp, "icd10cm.csv")
+        _write(other, "A00,Cholera\n")
+        try:
+            list(iter_icd10cm_descriptions(other))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("an unrecognised file type must be an error")
+        empty = os.path.join(tmp, "icd10cm-order-2027.txt")
+        _write(empty, "not an order file\n")
+        try:
+            load_icd10cm_words(empty)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("a file with no descriptions must be an error")
+
+
+def test_provenance_records_restriction_levels_and_icd_source():
+    from main import provenance_comment
+
+    lines = provenance_comment(
+        entry_count=3,
+        included_sab={"RXNORM"},
+        generated_utc="2026-12-21T00:00:00Z",
+        restriction_levels={"RXNORM": "0", "ICD10CM": "4"},
+        icd10cm_source="/data/icd10cm-tabular_-2027.xml",
+    )
+    text = "\n".join(lines)
+    assert "# UMLS source restriction levels (SRL, from MRSAB.RRF): RXNORM=0" in text, text
+    assert "ICD10CM=4" not in text, text
+    assert "# ICD-10-CM: CDC/NCHS FY2027 release (icd10cm-tabular_-2027.xml)" in text, text
+    assert "not via UMLS" in text, text
+    assert all(line.startswith("#") for line in lines), lines
+
+
+def test_icd10cm_source_and_restriction_flags_parse():
     from main import _parse_args
 
     assert _parse_args([]).icd10cm_source is None
-    # An empty string means "not supplied" (the convention the other opt-in flags
-    # use via `or None`) and must not trip the guard.
-    assert _parse_args(["--icd10cm-source", ""]).icd10cm_source == ""
+    assert _parse_args([]).allow_restricted_sources is False
+    args = _parse_args(["--icd10cm-source", "x.xml", "--allow-restricted-sources"])
+    assert args.icd10cm_source == "x.xml"
+    assert args.allow_restricted_sources is True
 
 
 def test_add_lowercase_headwords_twin_source_is_deterministic():
@@ -1612,4 +1898,5 @@ def test_add_lowercase_headwords_twin_source_is_deterministic():
         f"add_lowercase_headwords twin attribution is seed-dependent: "
         f"{len(seen)} distinct results over 8 seeds: {sorted(seen)}"
     )
-    assert seen == {b'[["hbs", "HbS"]]\n'}, seen
+    # Compare without the line ending, which is \r\n on Windows.
+    assert {out.strip() for out in seen} == {b'[["hbs", "HbS"]]'}, seen

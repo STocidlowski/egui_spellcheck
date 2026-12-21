@@ -19,9 +19,21 @@
 //! Note the distinct-token delta is larger than the occurrence delta because
 //! many entries are *renames*, not new flags: baseline emits `brca` (flagged)
 //! where the digit tokenizer emits `brca1` (also flagged).
+#![expect(clippy::print_stdout, reason = "a measurement tool: its report is the stdout output")]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a one-off measurement tool should abort loudly on a missing corpus or bad dictionary"
+)]
+#![expect(
+    clippy::string_slice,
+    reason = "slice bounds come from `char_indices` and ASCII-digit counts, so they are always char boundaries"
+)]
 
-use std::collections::HashSet;
-use std::io::BufRead as _;
+use std::{
+    collections::HashSet,
+    io::BufRead as _,
+};
 
 #[path = "../benches/common/mod.rs"]
 mod common;
@@ -29,18 +41,16 @@ mod common;
 const ORDINALS: [&str; 4] = ["th", "st", "nd", "rd"];
 
 fn tokenize(text: &str, digits: bool) -> Vec<String> {
-    let is_wc = |c: char| {
-        c.is_alphabetic() || c == '\'' || c == '\u{2019}' || (digits && c.is_ascii_digit())
-    };
+    let is_wc = |c: char| c.is_alphabetic() || c == '\'' || c == '\u{2019}' || (digits && c.is_ascii_digit());
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
     let flush = |s: usize, e: usize, out: &mut Vec<String>| {
         let mut t = text[s..e].trim_matches(|c| c == '\'' || c == '\u{2019}');
-        if t.is_empty() || !t.chars().any(|c| c.is_alphabetic()) {
+        if t.is_empty() || !t.chars().any(char::is_alphabetic) {
             return;
         }
         if digits {
-            let d = t.bytes().take_while(|b| b.is_ascii_digit()).count();
+            let d = t.bytes().take_while(u8::is_ascii_digit).count();
             if d > 0 {
                 let rest = &t[d..];
                 let ordinal = ORDINALS
@@ -51,8 +61,8 @@ fn tokenize(text: &str, digits: bool) -> Vec<String> {
                 }
             }
         }
-        if !t.is_empty() && t.chars().any(|c| c.is_alphabetic()) {
-            out.push(t.to_string());
+        if !t.is_empty() && t.chars().any(char::is_alphabetic) {
+            out.push(t.to_owned());
         }
     };
     for (i, ch) in text.char_indices() {
@@ -73,9 +83,7 @@ fn tokenize(text: &str, digits: bool) -> Vec<String> {
 }
 
 fn main() {
-    let path = std::env::args()
-        .nth(1)
-        .expect("usage: digit_delta <corpus-file>");
+    let path = std::env::args().nth(1).expect("usage: digit_delta <corpus-file>");
     let corpus: Vec<String> = std::io::BufReader::new(std::fs::File::open(&path).unwrap())
         .lines()
         .map(|l| l.unwrap())
@@ -90,7 +98,7 @@ fn main() {
             return false;
         }
         let l: String = w.chars().filter(|c| !c.is_ascii_digit()).collect();
-        !l.is_empty() && l.chars().all(|c| c.is_alphabetic()) && known(&l)
+        !l.is_empty() && l.chars().all(char::is_alphabetic) && known(&l)
     };
 
     let mut base: HashSet<String> = HashSet::new();
@@ -111,15 +119,8 @@ fn main() {
     added.sort();
     let mut removed: Vec<String> = base.difference(&new).cloned().collect();
     removed.sort();
-    println!(
-        "distinct flagged tokens: baseline={} digits={}",
-        base.len(),
-        new.len()
-    );
-    println!(
-        "\nNEWLY FLAGGED by the digit change ({} distinct):",
-        added.len()
-    );
+    println!("distinct flagged tokens: baseline={} digits={}", base.len(), new.len());
+    println!("\nNEWLY FLAGGED by the digit change ({} distinct):", added.len());
     for w in added.iter().take(80) {
         print!("{w} ");
     }

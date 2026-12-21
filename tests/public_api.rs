@@ -1,4 +1,7 @@
-use egui_spellcheck::{SpellCheckTextEdit, suggestions};
+use egui_spellcheck::{
+    SpellCheckTextEdit,
+    suggestions,
+};
 
 #[test]
 fn public_widget_api_supports_the_documented_builder_configuration() {

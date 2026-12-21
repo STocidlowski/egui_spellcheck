@@ -6,11 +6,12 @@
 //! `cfg`-gated so the `wasm32` paths run inline) and ships an embedded
 //! `en_US` dictionary.
 //!
-//! "WASM-friendly" has one caveat inherited from the dependency graph: the default
+//! "WASM-friendly" has one wrinkle inherited from the dependency graph: the default
 //! features pull `getrandom` (via `ahash`, from both `harper-core` and
 //! `symspell_rs`), which refuses to build for `wasm32-unknown-unknown` until its
-//! `wasm_js` feature is enabled by the consuming application. See the README's
-//! WebAssembly section. A spelling-only build does not pull it.
+//! `wasm_js` feature is enabled. This crate enables it through a target-gated
+//! dependency, so consumers need do nothing. See the README's WebAssembly
+//! section. A spelling-only build does not pull it.
 //!
 //! Per the project's patient-safety principle, the widget *only* flags and
 //! suggests; it never autocorrects clinical text. Suggestions are surfaced via
@@ -37,15 +38,36 @@
 //! selection is sampled once when the menu opens and cleared when it closes, so
 //! we never re-scan the buffer every frame.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::OnceLock;
+use std::{
+    collections::{
+        BTreeSet,
+        HashMap,
+        HashSet,
+    },
+    sync::OnceLock,
+};
 
 /// SymSpell-backed suggestion fallback. See `spell_check/fast_suggest.rs`.
 mod fast_suggest;
 
-use egui::text::{ByteIndex, LayoutJob, LayoutSection};
-use egui::{Color32, FontSelection, Response, Stroke, TextEdit, TextFormat, Ui};
-use serde::{Deserialize, Serialize};
+use egui::{
+    Color32,
+    FontSelection,
+    Response,
+    Stroke,
+    TextEdit,
+    TextFormat,
+    Ui,
+    text::{
+        ByteIndex,
+        LayoutJob,
+        LayoutSection,
+    },
+};
+use serde::{
+    Deserialize,
+    Serialize,
+};
 use spellbook::Dictionary;
 
 /// Embedded Hunspell dictionary (`en_US`). Bundled so the checker works offline
@@ -56,11 +78,11 @@ const EN_US_DIC: &str = include_str!("spell_check/dictionaries/en_US.dic");
 /// Supplemental medical word list (drug names, lab/test names, etc.) that the
 /// stock `en_US` dictionary doesn't know about. It is compiled only when the
 /// `medical-en` feature is enabled, which it is by default. Both files are
-/// `include_str!`-embedded, so the feature costs ~282 KB in the binary whether
-/// or not the widget is ever shown: 285,887 B of `.dic` plus 3,387 B of `.aff`
-/// is 289,274 B of embedded string data.
+/// `include_str!`-embedded, so the feature costs ~305 KB in the binary whether
+/// or not the widget is ever shown: 308,697 B of `.dic` plus 3,387 B of `.aff`
+/// is 312,084 B of embedded string data.
 ///
-/// Do not "correct" that to the 288,616 B figure used in the README and
+/// Do not "correct" that to the binary-size figure used in the README and
 /// CHANGELOG. That one is the *binary-size* delta measured `grammar` ->
 /// `grammar+medical-en` on the release demo build -- a different quantity,
 /// measured a different way. The two are close only because the embedded data
@@ -89,14 +111,14 @@ const PERSONAL_DICTIONARY_KEY: &str = "spellcheck.personal_dictionary";
 ///
 /// Shared by [`fast_suggest`] (which builds its own index) and the tests that
 /// assert dictionary shape, so they cannot drift from the engine's view. It is
-/// dead in builds that enable neither `fast-suggest` nor tests, hence the allow.
-#[allow(dead_code)]
+/// dead in builds that enable neither `fast-suggest` nor tests, hence the expect.
+#[cfg_attr(
+    not(all(feature = "medical-en", any(test, feature = "fast-suggest"))),
+    expect(dead_code, reason = "only used by fast_suggest and the medical-dictionary tests")
+)]
 fn dic_entry_lines(dic: &str) -> impl Iterator<Item = &str> {
     let mut lines = dic.lines().peekable();
-    while lines
-        .peek()
-        .is_some_and(|l| l.trim_start().starts_with('#'))
-    {
+    while lines.peek().is_some_and(|l| l.trim_start().starts_with('#')) {
         lines.next();
     }
     lines.next(); // the word-count line
@@ -145,14 +167,14 @@ pub enum DictionaryStatus {
 impl DictionaryStatus {
     /// Whether checking is working normally.
     #[must_use]
-    pub fn is_ok(&self) -> bool {
+    pub const fn is_ok(&self) -> bool {
         matches!(self, Self::Ok)
     }
 
     /// Whether the failure is the total one (base dictionary unusable, so
     /// everything fails open).
     #[must_use]
-    pub fn is_total_failure(&self) -> bool {
+    pub const fn is_total_failure(&self) -> bool {
         matches!(self, Self::BaseDictionaryFailed { .. })
     }
 }
@@ -169,15 +191,19 @@ fn status_slot() -> &'static std::sync::Mutex<Option<DictionaryStatus>> {
 /// Record a dictionary load outcome. A base-dictionary failure always wins over a
 /// medical one, since it is the more severe condition.
 fn record_status(status: DictionaryStatus) {
-    let mut slot = status_slot()
-        .lock()
-        .expect("spellcheck dictionary status mutex poisoned");
-    let replace = match (&*slot, &status) {
-        (None, _) => true,
-        (Some(DictionaryStatus::BaseDictionaryFailed { .. }), _) => false,
-        (Some(DictionaryStatus::Ok), DictionaryStatus::MedicalDictionaryFailed { .. }) => true,
-        _ => false,
-    };
+    // The slot only ever holds a fully written value, so a poisoned lock (a
+    // panic elsewhere while it was held) leaves nothing inconsistent to guard.
+    let mut slot = status_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Replace an empty slot, or upgrade `Ok` to a medical failure. A recorded
+    // base-dictionary failure is never overwritten.
+    let replace = matches!(
+        (&*slot, &status),
+        (None, _)
+            | (
+                Some(DictionaryStatus::Ok),
+                DictionaryStatus::MedicalDictionaryFailed { .. }
+            )
+    );
     if replace {
         *slot = Some(status);
     }
@@ -195,10 +221,7 @@ fn record_status(status: DictionaryStatus) {
 /// // After `prewarm()`, a healthy build reports `Ok`.
 /// let status = egui_spellcheck::dictionary_status();
 /// assert!(
-///     matches!(
-///         status,
-///         DictionaryStatus::NotLoaded | DictionaryStatus::Ok
-///     ),
+///     matches!(status, DictionaryStatus::NotLoaded | DictionaryStatus::Ok),
 ///     "bundled dictionaries must parse: {status:?}"
 /// );
 /// ```
@@ -206,7 +229,7 @@ fn record_status(status: DictionaryStatus) {
 pub fn dictionary_status() -> DictionaryStatus {
     status_slot()
         .lock()
-        .expect("spellcheck dictionary status mutex poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
         .unwrap_or_default()
 }
@@ -226,9 +249,7 @@ fn dictionary() -> Option<&'static Dictionary> {
             // `None`. Loudly recorded so the app can surface it -- see
             // `dictionary_status`.
             log::error!("SPELLCHECK DISABLED: failed to load en_US spelling dictionary: {err}");
-            record_status(DictionaryStatus::BaseDictionaryFailed {
-                error: err.to_string(),
-            });
+            record_status(DictionaryStatus::BaseDictionaryFailed { error: err.to_string() });
             None
         }
     })
@@ -247,9 +268,7 @@ fn medical_dictionary() -> Option<&'static Dictionary> {
             // be flagged. Worth surfacing -- a silently missing medical list means
             // every drug name in a clinical note gets a red squiggle.
             log::error!("SPELLCHECK DEGRADED: failed to load medical spelling dictionary: {err}");
-            record_status(DictionaryStatus::MedicalDictionaryFailed {
-                error: err.to_string(),
-            });
+            record_status(DictionaryStatus::MedicalDictionaryFailed { error: err.to_string() });
             None
         }
     })
@@ -262,9 +281,8 @@ fn medical_dictionary() -> Option<&'static Dictionary> {
 /// * the spellbook base (`en_US`) dictionary,
 /// * the supplemental medical dictionary (when the `medical-en` feature is on),
 /// * the SymSpell fallback index used by `fast-suggest` (~136 ms measured),
-/// * harper's curated grammar dictionary (when the `grammar` feature is on) --
-///   the dominant startup cost, since harper unpacks a large embedded FST on
-///   first use.
+/// * harper's curated grammar dictionary (when the `grammar` feature is on) -- the dominant startup
+///   cost, since harper unpacks a large embedded FST on first use.
 ///
 /// Each engine caches into a process-wide `OnceLock` (or harper's internal
 /// memo), so calling this from any thread populates the same shared instance
@@ -285,8 +303,9 @@ fn warm_engines() {
     let _ = grammar_spans("warm up");
 }
 
-/// Kicks off building the spelling and grammar engines on a background thread so
-/// the first spell/grammar check in the UI doesn't stall while the (large)
+/// Kicks off building the spelling and grammar engines on a background thread.
+///
+/// This way the first spell/grammar check in the UI doesn't stall while the (large)
 /// harper grammar dictionary and the spellbook word lists are constructed.
 ///
 /// Call this once at application startup (e.g. from the first frame or before
@@ -304,7 +323,10 @@ fn warm_engines() {
 /// `wasm32-unknown-unknown`), so the engines are built eagerly on the calling
 /// thread instead.
 pub fn prewarm() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{
+        AtomicBool,
+        Ordering,
+    };
 
     static STARTED: AtomicBool = AtomicBool::new(false);
     // Only the first caller performs the warm-up.
@@ -375,9 +397,7 @@ fn load_session_ignored(ui: &Ui) -> HashSet<String> {
 fn ignore_for_session(ui: &Ui, word: &str) {
     let key = word.to_lowercase();
     ui.data_mut(|d| {
-        let mut ignored = d
-            .get_temp::<SessionIgnored>(session_ignored_id())
-            .unwrap_or_default();
+        let mut ignored = d.get_temp::<SessionIgnored>(session_ignored_id()).unwrap_or_default();
         ignored.0.insert(key);
         d.insert_temp(session_ignored_id(), ignored);
     });
@@ -422,7 +442,7 @@ impl CheckContext {
             return cached;
         }
         let result = self.is_correct(word);
-        memo.insert(word.to_string(), result);
+        memo.insert(word.to_owned(), result);
         result
     }
 
@@ -461,14 +481,12 @@ impl CheckContext {
             return false;
         }
         let letters: String = word.chars().filter(|c| !c.is_ascii_digit()).collect();
-        !letters.is_empty()
-            && letters.chars().all(|c| c.is_alphabetic())
-            && self.known_to_some_dictionary(&letters)
+        !letters.is_empty() && letters.chars().all(char::is_alphabetic) && Self::known_to_some_dictionary(&letters)
     }
 
     /// Whether `word` is known to the base or the medical dictionary (ignoring
     /// the personal/ignored lists, which are keyed on whole tokens).
-    fn known_to_some_dictionary(&self, word: &str) -> bool {
+    fn known_to_some_dictionary(word: &str) -> bool {
         if let Some(dict) = dictionary()
             && dict.check(word)
         {
@@ -490,6 +508,11 @@ impl CheckContext {
     /// O(N) ngram fallback disabled and a SymSpell index supplies the fallback
     /// instead (see `spell_check/fast_suggest.rs`). Without it, behaviour is
     /// unchanged from before that feature existed.
+    #[expect(
+        clippy::unused_self,
+        reason = "kept a method so the worker's SuggestRequest carries the context it is computed for; \
+                  dropping `self` would leave that field (also built by the tests) unread"
+    )]
     fn suggestions(&self, word: &str) -> Vec<String> {
         #[cfg(all(feature = "fast-suggest", feature = "medical-en"))]
         if let (Some(base), Some(med)) = (dictionary(), medical_dictionary())
@@ -514,7 +537,10 @@ impl CheckContext {
     /// cached spans are still valid. Recomputed spans pick up newly added
     /// personal/ignored words.
     fn signature(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
+        use std::hash::{
+            Hash as _,
+            Hasher as _,
+        };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         for w in &self.personal {
             w.hash(&mut hasher);
@@ -542,33 +568,28 @@ struct WordSpan {
 ///
 /// Hyphen handling, deliberately *unchanged* from the original:
 ///
-/// * **A hyphen separates words.** So a hyphenated headword is never presented
-///   to `check` whole; only its parts are. Keeping the hyphen inside tokens was
-///   implemented and measured, and rejected: on a 60k-line clinical corpus it
-///   flagged **+5.2%** more tokens, and even with two compensating fallbacks it
-///   was only −1.2%, i.e. within noise of neutral. The user's own corpus
-///   measured **+18.1%**. The gap is closed on the dictionary side instead: the
-///   generator emits every hyphen sub-part as its own headword (so `Cheyne` is
-///   now in `medical.dic`; before the 2026-12-08 regeneration, 1,274 hyphenated
-///   headwords were unreachable this way). See `examples/tokenizer_ab.rs` and
-///   `examples/hyphen_with_subparts.rs`.
+/// * **A hyphen separates words.** So a hyphenated headword is never presented to `check` whole;
+///   only its parts are. Keeping the hyphen inside tokens was implemented and measured, and
+///   rejected: on a 60k-line clinical corpus it flagged **+5.2%** more tokens, and even with two
+///   compensating fallbacks it was only −1.2%, i.e. within noise of neutral. The user's own corpus
+///   measured **+18.1%**. The gap is closed on the dictionary side instead: the generator emits
+///   every hyphen sub-part as its own headword (so `Cheyne` is now in `medical.dic`; before the
+///   2026-12-08 regeneration, 1,274 hyphenated headwords were unreachable this way). See
+///   `examples/tokenizer_ab.rs` and `examples/hyphen_with_subparts.rs`.
 ///
 /// Digit handling, deliberate and load-bearing:
 ///
-/// * **Digits continue a token but a token must contain at least one letter.**
-///   So `SpO2`, `CO2` and `O2` are single tokens (they used to split into `Sp`+`2`
-///   etc., which made alphanumeric clinical tokens impossible to match even when
-///   the dictionary contained them), while bare numbers stay out of the checker:
-///   `38.4`, `120/80` and `Take 2 tablets` flag nothing.
-/// * **Leading digits are kept only for ordinal suffixes** (`th`/`st`/`nd`/`rd`,
-///   case-insensitive), so `56714th`, `1st` and `123rd` are checked as whole
-///   tokens. `en_US.aff` declares `COMPOUNDRULE n*1t` / `n*mp` precisely for
-///   these forms, and spellbook accepts `56714th` -- but the old tokenizer split
-///   it into `56714` + `th`, and `th` is flagged because it is an
-///   only-in-compound entry. A digit run with any other trailing letters is
-///   trimmed back to the letters, so `10mg` checks as `mg` (a real word) rather
-///   than as `10mg` (not a word). Flagging doses would be a false positive, and
-///   `mg`/`ml`/`kg` are already in `en_US`.
+/// * **Digits continue a token but a token must contain at least one letter.** So `SpO2`, `CO2` and
+///   `O2` are single tokens (they used to split into `Sp`+`2` etc., which made alphanumeric
+///   clinical tokens impossible to match even when the dictionary contained them), while bare
+///   numbers stay out of the checker: `38.4`, `120/80` and `Take 2 tablets` flag nothing.
+/// * **Leading digits are kept only for ordinal suffixes** (`th`/`st`/`nd`/`rd`, case-insensitive),
+///   so `56714th`, `1st` and `123rd` are checked as whole tokens. `en_US.aff` declares
+///   `COMPOUNDRULE n*1t` / `n*mp` precisely for these forms, and spellbook accepts `56714th` -- but
+///   the old tokenizer split it into `56714` + `th`, and `th` is flagged because it is an
+///   only-in-compound entry. A digit run with any other trailing letters is trimmed back to the
+///   letters, so `10mg` checks as `mg` (a real word) rather than as `10mg` (not a word). Flagging
+///   doses would be a false positive, and `mg`/`ml`/`kg` are already in `en_US`.
 ///
 /// Note on `en_US.aff:17`'s `WORDCHARS 0123456789`: spellbook has **no**
 /// `WORDCHARS` parser (verified by diffing an `.aff` with and without the line --
@@ -587,12 +608,11 @@ fn word_spans(text: &str) -> Vec<WordSpan> {
         let part_of_word = is_word_char(ch);
         match (part_of_word, start) {
             (true, None) => start = Some(i),
-            (true, Some(_)) => {}
             (false, Some(s)) => {
                 push_word_span(&mut spans, text, s, i, &ORDINAL_SUFFIXES);
                 start = None;
             }
-            (false, None) => {}
+            (true, Some(_)) | (false, None) => {}
         }
     }
     if let Some(s) = start {
@@ -608,7 +628,11 @@ fn is_word_char(c: char) -> bool {
 /// Turns the raw run `text[s..e)` into a token span, applying the digit rules
 /// documented on [`word_spans`], then trimming surrounding apostrophes.
 fn push_word_span(spans: &mut Vec<WordSpan>, text: &str, s: usize, e: usize, ordinals: &[&str]) {
-    let word = &text[s..e];
+    // `s..e` always comes from `char_indices` boundaries; a bad range is skipped
+    // rather than flagged.
+    let Some(word) = text.get(s..e) else {
+        return;
+    };
     // Trim surrounding apostrophes: quotes around a word are not part of it.
     // Trimming them first also keeps a leading quote from hiding a leading digit.
     let trim = |c: char| c == '\'' || c == '\u{2019}';
@@ -616,33 +640,33 @@ fn push_word_span(spans: &mut Vec<WordSpan>, text: &str, s: usize, e: usize, ord
     if trimmed.is_empty() {
         return;
     }
-    let lead = word.len() - word.trim_start_matches(trim).len();
-    let mut tok_start = s + lead;
+    let lead = word.len().saturating_sub(word.trim_start_matches(trim).len());
+    let mut tok_start = s.saturating_add(lead);
     let mut tok = trimmed;
 
     // A token must contain a letter: pure numbers are not spellable and must not
     // be flagged.
-    if !tok.chars().any(|c| c.is_alphabetic()) {
+    if !tok.chars().any(char::is_alphabetic) {
         return;
     }
     // Drop a leading digit run unless what follows it is an ordinal suffix.
-    let digits = tok.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let rest = tok.trim_start_matches(|c: char| c.is_ascii_digit());
+    let digits = tok.len().saturating_sub(rest.len());
     if digits > 0 {
-        let rest = &tok[digits..];
         let is_ordinal = ordinals
             .iter()
             .any(|suf| rest.len() == suf.len() && rest.eq_ignore_ascii_case(suf));
         if !is_ordinal {
-            tok_start += digits;
+            tok_start = tok_start.saturating_add(digits);
             tok = rest;
         }
     }
-    if tok.is_empty() || !tok.chars().any(|c| c.is_alphabetic()) {
+    if tok.is_empty() || !tok.chars().any(char::is_alphabetic) {
         return;
     }
     spans.push(WordSpan {
         start: tok_start,
-        end: tok_start + tok.len(),
+        end: tok_start.saturating_add(tok.len()),
     });
 }
 
@@ -650,12 +674,11 @@ fn push_word_span(spans: &mut Vec<WordSpan>, text: &str, s: usize, e: usize, ord
 /// (the base dictionary, optional feature-selected medical list, and
 /// personal/session words). If the base dictionary failed to load,
 /// `ctx.is_correct` fails open, so nothing is flagged (never block typing).
-#[cfg(debug_assertions)]
 #[cfg(test)]
 fn misspelled_spans(text: &str, ctx: &CheckContext) -> Vec<WordSpan> {
     word_spans(text)
         .into_iter()
-        .filter(|span| !ctx.is_correct(&text[span.start..span.end]))
+        .filter(|span| text.get(span.start..span.end).is_some_and(|word| !ctx.is_correct(word)))
         .collect()
 }
 
@@ -663,18 +686,18 @@ fn misspelled_spans(text: &str, ctx: &CheckContext) -> Vec<WordSpan> {
 /// that already appeared in this (or a previous, same-context) pass is not
 /// re-checked against the dictionaries. This is what keeps the debounced
 /// re-check cheap on long notes: only genuinely new tokens cost a lookup.
-fn misspelled_spans_memo(
-    text: &str,
-    ctx: &CheckContext,
-    memo: &mut HashMap<String, bool>,
-) -> Vec<WordSpan> {
+fn misspelled_spans_memo(text: &str, ctx: &CheckContext, memo: &mut HashMap<String, bool>) -> Vec<WordSpan> {
     word_spans(text)
         .into_iter()
-        .filter(|span| !ctx.is_correct_memo(&text[span.start..span.end], memo))
+        .filter(|span| {
+            text.get(span.start..span.end)
+                .is_some_and(|word| !ctx.is_correct_memo(word, memo))
+        })
         .collect()
 }
 
 /// Suggestions for a single (assumed misspelled) word, in best-first order.
+#[must_use]
 pub fn suggestions(word: &str) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(dict) = dictionary() {
@@ -743,10 +766,10 @@ impl SpanRemap {
         // (The bytes before `prefix` are identical, so a boundary in `old` is a
         // boundary in `new` as well. The same holds for the suffix below.)
         while !old.is_char_boundary(prefix) {
-            prefix -= 1;
+            prefix = prefix.saturating_sub(1);
         }
         // The suffix may not reach back into the prefix ("aa" -> "aaa").
-        let max_suffix = ob.len().min(nb.len()) - prefix;
+        let max_suffix = ob.len().min(nb.len()).saturating_sub(prefix);
         let mut suffix = ob
             .iter()
             .rev()
@@ -754,13 +777,13 @@ impl SpanRemap {
             .take(max_suffix)
             .take_while(|(a, b)| a == b)
             .count();
-        while !old.is_char_boundary(ob.len() - suffix) {
-            suffix -= 1;
+        while !old.is_char_boundary(ob.len().saturating_sub(suffix)) {
+            suffix = suffix.saturating_sub(1);
         }
         Some(Self {
             prefix,
-            old_end: ob.len() - suffix,
-            new_end: nb.len() - suffix,
+            old_end: ob.len().saturating_sub(suffix),
+            new_end: nb.len().saturating_sub(suffix),
         })
     }
 
@@ -783,8 +806,8 @@ impl SpanRemap {
                     .is_some_and(is_word_char);
             (!grown).then_some((start, end))
         } else if start >= self.old_end {
-            let start = start - self.old_end + self.new_end;
-            let end = end - self.old_end + self.new_end;
+            let start = start.saturating_sub(self.old_end).saturating_add(self.new_end);
+            let end = end.saturating_sub(self.old_end).saturating_add(self.new_end);
             let grown = is_word
                 && start == self.new_end
                 && new
@@ -803,12 +826,7 @@ impl SpanRemap {
 /// [`build_layout_job_colored`]; retained as a spelling-only helper for the
 /// tests (the widget itself goes through [`build_layout_job_colored`]).
 #[cfg(test)]
-fn build_layout_job(
-    text: &str,
-    spans: &[WordSpan],
-    base: TextFormat,
-    wrap_width: f32,
-) -> LayoutJob {
+fn build_layout_job(text: &str, spans: &[WordSpan], base: TextFormat, wrap_width: f32) -> LayoutJob {
     let colored: Vec<ColoredSpan> = spans
         .iter()
         .map(|s| ColoredSpan {
@@ -826,14 +844,9 @@ fn build_layout_job(
 /// lint covering a misspelled word) are resolved by the same forward-cursor
 /// logic that drops stale ranges, so a later overlapping span is skipped rather
 /// than slicing mid-codepoint.
-fn build_layout_job_colored(
-    text: &str,
-    spans: &[ColoredSpan],
-    base: TextFormat,
-    wrap_width: f32,
-) -> LayoutJob {
+fn build_layout_job_colored(text: &str, spans: &[ColoredSpan], base: TextFormat, wrap_width: f32) -> LayoutJob {
     let len = text.len();
-    let mut sections = Vec::with_capacity(spans.len() * 2 + 1);
+    let mut sections = Vec::with_capacity(spans.len().saturating_mul(2).saturating_add(1));
     let mut cursor = 0usize;
     for span in spans {
         // The cached spans may have been computed against an older version of
@@ -869,7 +882,7 @@ fn build_layout_job_colored(
         sections.push(LayoutSection {
             leading_space: 0.0,
             byte_range: ByteIndex(cursor)..ByteIndex(text.len()),
-            format: base.clone(),
+            format: base,
         });
     }
 
@@ -894,14 +907,10 @@ fn build_layout_job_colored(
 /// stale/out-of-bounds ranges so we never slice mid-codepoint.
 fn apply_selection_background(job: &mut LayoutJob, start: usize, end: usize, color: Color32) {
     let text_len = job.text.len();
-    if start >= end
-        || end > text_len
-        || !job.text.is_char_boundary(start)
-        || !job.text.is_char_boundary(end)
-    {
+    if start >= end || end > text_len || !job.text.is_char_boundary(start) || !job.text.is_char_boundary(end) {
         return;
     }
-    let mut out: Vec<LayoutSection> = Vec::with_capacity(job.sections.len() + 2);
+    let mut out: Vec<LayoutSection> = Vec::with_capacity(job.sections.len().saturating_add(2));
     for section in job.sections.drain(..) {
         let s = section.byte_range.start.0;
         let e = section.byte_range.end.0;
@@ -923,11 +932,7 @@ fn apply_selection_background(job: &mut LayoutJob, start: usize, end: usize, col
         sel_format.background = color;
         out.push(LayoutSection {
             // `leading_space` only applies to the first sub-section.
-            leading_space: if s >= start {
-                section.leading_space
-            } else {
-                0.0
-            },
+            leading_space: if s >= start { section.leading_space } else { 0.0 },
             byte_range: ByteIndex(s.max(start))..ByteIndex(e.min(end)),
             format: sel_format,
         });
@@ -976,10 +981,18 @@ struct GrammarSpan {
 /// on words our dictionaries already treat as correct.
 #[cfg(feature = "grammar")]
 fn grammar_spans(text: &str) -> Vec<GrammarSpan> {
-    use harper_core::linting::{LintGroup, LintKind, Linter, Suggestion};
-    use harper_core::parsers::PlainEnglish;
-    use harper_core::spell::FstDictionary;
-    use harper_core::{Dialect, Document};
+    use harper_core::{
+        Dialect,
+        Document,
+        linting::{
+            LintGroup,
+            LintKind,
+            Linter as _,
+            Suggestion,
+        },
+        parsers::PlainEnglish,
+        spell::FstDictionary,
+    };
 
     if text.is_empty() {
         return Vec::new();
@@ -1046,6 +1059,11 @@ const SPELLCHECK_DEBOUNCE_SECS: f64 = 0.4;
 /// UI at full frame rate during a long lookup.
 const SUGGESTION_POLL_INTERVAL_MS: u64 = 50;
 
+/// Minimum width of the right-click context menu. egui's context menu defaults
+/// to a narrow, button-sized width which truncates long suggestions; this gives
+/// it a sensible minimum.
+const MENU_MIN_WIDTH: f32 = 220.0;
+
 /// Per-id cache of the misspelled spans for a given text, so spellchecking only
 /// runs when the inputs actually change (not every frame) and only after the
 /// user pauses typing. The cache key mixes the text with the
@@ -1106,7 +1124,7 @@ impl SpellCache {
             return false;
         };
         #[cfg(feature = "grammar")]
-        let before = self.spans.len() + self.grammar_spans.len();
+        let before = self.spans.len().saturating_add(self.grammar_spans.len());
         #[cfg(not(feature = "grammar"))]
         let before = self.spans.len();
         self.spans = self
@@ -1126,7 +1144,7 @@ impl SpellCache {
                 None => false,
             });
         #[cfg(feature = "grammar")]
-        let after = self.spans.len() + self.grammar_spans.len();
+        let after = self.spans.len().saturating_add(self.grammar_spans.len());
         #[cfg(not(feature = "grammar"))]
         let after = self.spans.len();
         if after < before {
@@ -1139,7 +1157,10 @@ impl SpellCache {
 }
 
 fn hash_text(text: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
+    use std::hash::{
+        Hash as _,
+        Hasher as _,
+    };
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut hasher);
     hasher.finish()
@@ -1194,10 +1215,24 @@ fn compute_check(text: &str, ctx: &CheckContext, memo: &mut HashMap<String, bool
 /// path in [`SpellCheckTextEdit::show`].
 #[cfg(not(target_arch = "wasm32"))]
 mod background {
-    use super::{CheckContext, CheckOutcome, compute_check};
-    use std::collections::HashMap;
-    use std::sync::mpsc::{Receiver, Sender, channel};
-    use std::sync::{Mutex, OnceLock};
+    use super::{
+        CheckContext,
+        CheckOutcome,
+        compute_check,
+    };
+    use std::{
+        collections::HashMap,
+        sync::{
+            Mutex,
+            OnceLock,
+            PoisonError,
+            mpsc::{
+                Receiver,
+                Sender,
+                channel,
+            },
+        },
+    };
 
     /// A unit of checking work handed to the background thread. Owns everything
     /// the check needs so no borrow (or `!Send` value) crosses the boundary.
@@ -1228,23 +1263,33 @@ mod background {
         RESULTS.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    fn sender() -> &'static Sender<Request> {
-        static SENDER: OnceLock<Sender<Request>> = OnceLock::new();
-        SENDER.get_or_init(|| {
-            let (tx, rx) = channel::<Request>();
-            std::thread::Builder::new()
-                .name("egui_spellcheck".to_owned())
-                .spawn(move || run(rx))
-                .expect("failed to spawn egui_spellcheck worker thread");
-            tx
-        })
+    /// The check worker's channel, or `None` if the worker thread could not be
+    /// spawned. That outcome is cached like a success: retrying a spawn the OS
+    /// just refused, on every keystroke, would not help.
+    fn sender() -> Option<&'static Sender<Request>> {
+        static SENDER: OnceLock<Option<Sender<Request>>> = OnceLock::new();
+        SENDER
+            .get_or_init(|| {
+                let (tx, rx) = channel::<Request>();
+                match std::thread::Builder::new()
+                    .name("egui_spellcheck".to_owned())
+                    .spawn(move || run(&rx))
+                {
+                    Ok(_) => Some(tx),
+                    Err(err) => {
+                        log::warn!("failed to spawn egui_spellcheck worker thread; background checks disabled: {err}");
+                        None
+                    }
+                }
+            })
+            .as_ref()
     }
 
     /// Worker loop. Keeps a per-widget `(signature, memo)` so re-checks only pay
     /// for newly typed words (mirroring the UI-thread memo the synchronous path
     /// uses), and coalesces queued requests so only the most recent text per
     /// widget is checked when several pile up during rapid typing.
-    fn run(rx: Receiver<Request>) {
+    fn run(rx: &Receiver<Request>) {
         let mut memos: HashMap<u64, (u64, HashMap<String, bool>)> = HashMap::new();
         while let Ok(first) = rx.recv() {
             // Drain everything already queued, keeping only the last request per id.
@@ -1255,25 +1300,20 @@ mod background {
             }
             for req in latest.into_values() {
                 let signature = req.ctx.signature();
-                let entry = memos
-                    .entry(req.id)
-                    .or_insert_with(|| (signature, HashMap::new()));
+                let entry = memos.entry(req.id).or_insert_with(|| (signature, HashMap::new()));
                 if entry.0 != signature {
                     entry.0 = signature;
                     entry.1.clear();
                 }
                 let outcome = compute_check(&req.text, &req.ctx, &mut entry.1);
-                results()
-                    .lock()
-                    .expect("spellcheck results mutex poisoned")
-                    .insert(
-                        req.id,
-                        Completed {
-                            key: req.key,
-                            text: req.text,
-                            outcome,
-                        },
-                    );
+                results().lock().unwrap_or_else(PoisonError::into_inner).insert(
+                    req.id,
+                    Completed {
+                        key: req.key,
+                        text: req.text,
+                        outcome,
+                    },
+                );
                 // Wake the UI so it polls and adopts the fresh spans.
                 req.egui_ctx.request_repaint();
             }
@@ -1281,10 +1321,13 @@ mod background {
     }
 
     /// Hand a checking request to the background thread (lazily starting it on
-    /// the first call). A failed send (worker gone) is ignored: the widget just
-    /// keeps showing its previous spans, an acceptable degradation.
+    /// the first call). A failed send (worker gone, or never started) is
+    /// ignored: the widget just keeps showing its previous spans, an acceptable
+    /// degradation.
     pub(super) fn request(req: Request) {
-        let _ = sender().send(req);
+        if let Some(tx) = sender() {
+            let _ = tx.send(req);
+        }
     }
 
     /// Take the most recent completed outcome for `id`, if any, along with the
@@ -1292,7 +1335,7 @@ mod background {
     pub(super) fn take(id: u64) -> Option<(u64, String, CheckOutcome)> {
         results()
             .lock()
-            .expect("spellcheck results mutex poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(&id)
             .map(|c| (c.key, c.text, c.outcome))
     }
@@ -1334,24 +1377,35 @@ mod background {
         RESULTS.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    fn suggest_sender() -> &'static Sender<SuggestRequest> {
-        static SENDER: OnceLock<Sender<SuggestRequest>> = OnceLock::new();
-        SENDER.get_or_init(|| {
-            let (tx, rx) = channel::<SuggestRequest>();
-            // A dedicated thread, rather than sharing the check worker's channel:
-            // the worker coalesces by keeping only the newest request per widget
-            // id, which is right for text checks but would silently drop a
-            // suggestion request that arrived in the same drain as a check. A
-            // separate thread also keeps a slow `suggest` from delaying a check.
-            std::thread::Builder::new()
-                .name("egui_spellcheck_suggest".to_owned())
-                .spawn(move || run_suggestions(rx))
-                .expect("failed to spawn egui_spellcheck suggestion thread");
-            tx
-        })
+    /// The suggestion worker's channel, or `None` if its thread could not be
+    /// spawned (cached, like [`sender`]).
+    fn suggest_sender() -> Option<&'static Sender<SuggestRequest>> {
+        static SENDER: OnceLock<Option<Sender<SuggestRequest>>> = OnceLock::new();
+        SENDER
+            .get_or_init(|| {
+                let (tx, rx) = channel::<SuggestRequest>();
+                // A dedicated thread, rather than sharing the check worker's channel:
+                // the worker coalesces by keeping only the newest request per widget
+                // id, which is right for text checks but would silently drop a
+                // suggestion request that arrived in the same drain as a check. A
+                // separate thread also keeps a slow `suggest` from delaying a check.
+                match std::thread::Builder::new()
+                    .name("egui_spellcheck_suggest".to_owned())
+                    .spawn(move || run_suggestions(&rx))
+                {
+                    Ok(_) => Some(tx),
+                    Err(err) => {
+                        log::warn!(
+                            "failed to spawn egui_spellcheck suggestion thread; suggestions will be computed inline: {err}"
+                        );
+                        None
+                    }
+                }
+            })
+            .as_ref()
     }
 
-    fn run_suggestions(rx: Receiver<SuggestRequest>) {
+    fn run_suggestions(rx: &Receiver<SuggestRequest>) {
         while let Ok(req) = rx.recv() {
             // Drain anything already queued, keeping only the newest request per
             // widget: if the user moved the menu to another word, computing the
@@ -1366,19 +1420,14 @@ mod background {
                 // every later menu would sit on "Checking…" forever, since the
                 // UI has no other way to learn the worker is gone. Delivering an
                 // empty list instead degrades one menu to "(no suggestions)".
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    req.ctx.suggestions(&req.word)
-                }));
-                let suggestions = match outcome {
-                    Ok(v) => v,
-                    Err(_) => {
-                        log::error!("spellcheck suggestion worker panicked for {:?}", req.word);
-                        Vec::new()
-                    }
-                };
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| req.ctx.suggestions(&req.word)));
+                let suggestions = outcome.unwrap_or_else(|_| {
+                    log::error!("spellcheck suggestion worker panicked for {:?}", req.word);
+                    Vec::new()
+                });
                 suggestion_results()
                     .lock()
-                    .expect("spellcheck suggestions mutex poisoned")
+                    .unwrap_or_else(PoisonError::into_inner)
                     .insert(
                         req.id,
                         CompletedSuggestions {
@@ -1396,7 +1445,7 @@ mod background {
     /// worker is gone and the caller must fall back to computing inline, so the
     /// menu can never be stranded waiting for a result that will not come.
     pub(super) fn request_suggestions(req: SuggestRequest) -> bool {
-        suggest_sender().send(req).is_ok()
+        suggest_sender().is_some_and(|tx| tx.send(req).is_ok())
     }
 
     /// Take the most recent completed suggestion list for `id`, if any, along
@@ -1404,7 +1453,7 @@ mod background {
     pub(super) fn take_suggestions(id: u64) -> Option<(u64, Vec<String>)> {
         suggestion_results()
             .lock()
-            .expect("spellcheck suggestions mutex poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(&id)
             .map(|c| (c.key, c.suggestions))
     }
@@ -1433,10 +1482,10 @@ pub struct SpellCheckTextEdit<'t> {
     interactive: bool,
 }
 
-impl<'t> SpellCheckTextEdit<'t> {
+impl SpellCheckTextEdit<'_> {
     /// Enable or disable user interaction while retaining spell-check styling.
     #[must_use]
-    pub fn interactive(mut self, interactive: bool) -> Self {
+    pub const fn interactive(mut self, interactive: bool) -> Self {
         self.interactive = interactive;
         self
     }
@@ -1444,16 +1493,16 @@ impl<'t> SpellCheckTextEdit<'t> {
 
 impl<'t> SpellCheckTextEdit<'t> {
     /// A single-line spellchecked text field.
-    pub fn singleline(text: &'t mut String) -> Self {
+    pub const fn singleline(text: &'t mut String) -> Self {
         Self::new(text, false)
     }
 
     /// A multi-line spellchecked text field.
-    pub fn multiline(text: &'t mut String) -> Self {
+    pub const fn multiline(text: &'t mut String) -> Self {
         Self::new(text, true)
     }
 
-    fn new(text: &'t mut String, multiline: bool) -> Self {
+    const fn new(text: &'t mut String, multiline: bool) -> Self {
         Self {
             text,
             multiline,
@@ -1479,14 +1528,14 @@ impl<'t> SpellCheckTextEdit<'t> {
 
     /// Desired width (e.g. `f32::INFINITY` to fill the available space).
     #[must_use]
-    pub fn desired_width(mut self, width: f32) -> Self {
+    pub const fn desired_width(mut self, width: f32) -> Self {
         self.desired_width = Some(width);
         self
     }
 
     /// Desired number of visible rows (multiline only).
     #[must_use]
-    pub fn desired_rows(mut self, rows: usize) -> Self {
+    pub const fn desired_rows(mut self, rows: usize) -> Self {
         self.desired_rows = Some(rows);
         self
     }
@@ -1518,6 +1567,10 @@ impl<'t> SpellCheckTextEdit<'t> {
     /// changed can therefore rely on that flag alone.
     ///
     /// [`TextEditOutput`]: egui::text_edit::TextEditOutput
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one frame of the widget end to end; splitting it is deferred past this release"
+    )]
     pub fn show(self, ui: &mut Ui) -> egui::text_edit::TextEditOutput {
         let id = self
             .id_salt
@@ -1531,13 +1584,18 @@ impl<'t> SpellCheckTextEdit<'t> {
         // Ctrl+Shift+Z.
         let mut key_modified_text = false;
         if self.interactive && ui.memory(|m| m.has_focus(id)) {
-            use egui::{Key, KeyboardShortcut, Modifiers};
+            use egui::{
+                Key,
+                KeyboardShortcut,
+                Modifiers,
+            };
             let redo_z = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
             let redo_y = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
             let undo = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
             let (redo_presses, undo_presses) = ui.input_mut(|i| {
-                let redo = i.count_and_consume_key(redo_z.modifiers, redo_z.logical_key)
-                    + i.count_and_consume_key(redo_y.modifiers, redo_y.logical_key);
+                let redo = i
+                    .count_and_consume_key(redo_z.modifiers, redo_z.logical_key)
+                    .saturating_add(i.count_and_consume_key(redo_y.modifiers, redo_y.logical_key));
                 let undo = i.count_and_consume_key(undo.modifiers, undo.logical_key);
                 (redo, undo)
             });
@@ -1565,9 +1623,7 @@ impl<'t> SpellCheckTextEdit<'t> {
         let ctx_signature = ctx.signature();
         let current_key = cache_key_with_signature(self.text, ctx_signature);
         let now = ui.input(|i| i.time);
-        let mut cache: SpellCache = ui
-            .data(|d| d.get_temp::<SpellCache>(id))
-            .unwrap_or_default();
+        let mut cache: SpellCache = ui.data(|d| d.get_temp::<SpellCache>(id)).unwrap_or_default();
         // Drop memoized per-word verdicts whenever the context changes, since a
         // word's correctness depends on the enabled dictionaries / word lists.
         if cache.memo_signature != ctx_signature {
@@ -1713,8 +1769,7 @@ impl<'t> SpellCheckTextEdit<'t> {
         let menu_selection_bytes: Option<(usize, usize)> = {
             let snap: ClipboardSnapshot = ui.data(|d| d.get_temp(clipboard_id)).unwrap_or_default();
             if snap.sel_end > snap.sel_start
-                && char_slice(self.text, snap.sel_start, snap.sel_end).as_deref()
-                    == Some(snap.selection.as_str())
+                && char_slice(self.text, snap.sel_start, snap.sel_end).as_deref() == Some(snap.selection.as_str())
             {
                 let b_start = self
                     .text
@@ -1765,13 +1820,12 @@ impl<'t> SpellCheckTextEdit<'t> {
         // up front (before `text_edit` mutably borrows `self.text`) lets us
         // preserve that selection for Cut/Copy and restore it while the menu is
         // open.
-        let prev_selection: Option<(usize, usize)> =
-            egui::widgets::text_edit::TextEditState::load(ui.ctx(), id)
-                .and_then(|s| s.cursor.char_range())
-                .map(|r| {
-                    let r = r.as_sorted_char_range();
-                    (r.start.into(), r.end.into())
-                });
+        let prev_selection: Option<(usize, usize)> = egui::widgets::text_edit::TextEditState::load(ui.ctx(), id)
+            .and_then(|s| s.cursor.char_range())
+            .map(|r| {
+                let r = r.as_sorted_char_range();
+                (r.start.into(), r.end.into())
+            });
 
         // egui collapses the field's stored selection to the click point on the
         // *press* of the mouse button (inside `TextEdit::show`), a frame (or more)
@@ -1797,8 +1851,7 @@ impl<'t> SpellCheckTextEdit<'t> {
         // Stored as a plain char range; a collapsed/empty selection is kept as
         // `(0, 0)` and ignored by the `e > s` guards below.
         let last_selection_id = id.with("last_selection");
-        let carried_selection: (usize, usize) =
-            ui.data(|d| d.get_temp(last_selection_id)).unwrap_or((0, 0));
+        let carried_selection: (usize, usize) = ui.data(|d| d.get_temp(last_selection_id)).unwrap_or((0, 0));
         if !ui.input(|i| i.pointer.any_down()) {
             ui.data_mut(|d| d.insert_temp(last_selection_id, prev_selection.unwrap_or((0, 0))));
         }
@@ -1849,10 +1902,7 @@ impl<'t> SpellCheckTextEdit<'t> {
         // `build_layout_job` for the same rationale).
         let len = self.text.len();
         let span_valid = |s: &WordSpan| {
-            s.start < s.end
-                && s.end <= len
-                && self.text.is_char_boundary(s.start)
-                && self.text.is_char_boundary(s.end)
+            s.start < s.end && s.end <= len && self.text.is_char_boundary(s.start) && self.text.is_char_boundary(s.end)
         };
 
         // On a right-click, find the misspelled word under the pointer so the
@@ -1873,10 +1923,12 @@ impl<'t> SpellCheckTextEdit<'t> {
                     .spans
                     .iter()
                     .find(|s| span_valid(s) && s.start <= byte && byte <= s.end)
-                    .map(|s| ClickedWord {
-                        word: self.text[s.start..s.end].to_owned(),
-                        start: s.start,
-                        end: s.end,
+                    .and_then(|s| {
+                        Some(ClickedWord {
+                            word: self.text.get(s.start..s.end)?.to_owned(),
+                            start: s.start,
+                            end: s.end,
+                        })
                     })
             });
             ui.data_mut(|d| d.insert_temp(menu_id, clicked.unwrap_or_default()));
@@ -1935,12 +1987,14 @@ impl<'t> SpellCheckTextEdit<'t> {
                             && g.start <= byte
                             && byte <= g.end
                     })
-                    .map(|g| ClickedGrammar {
-                        start: g.start,
-                        end: g.end,
-                        original: self.text[g.start..g.end].to_owned(),
-                        message: g.message.clone(),
-                        suggestions: g.suggestions.clone(),
+                    .and_then(|g| {
+                        Some(ClickedGrammar {
+                            start: g.start,
+                            end: g.end,
+                            original: self.text.get(g.start..g.end)?.to_owned(),
+                            message: g.message.clone(),
+                            suggestions: g.suggestions.clone(),
+                        })
                     })
             });
             ui.data_mut(|d| d.insert_temp(grammar_menu_id, clicked_grammar.unwrap_or_default()));
@@ -1975,8 +2029,7 @@ impl<'t> SpellCheckTextEdit<'t> {
             // word the menu has moved on to, so it is native-only too.
             #[cfg(not(target_arch = "wasm32"))]
             let want_key = suggestion_key(&clicked.word, ctx_signature);
-            let mut cached_sugg: CachedSuggestions =
-                ui.data(|d| d.get_temp(sugg_id)).unwrap_or_default();
+            let mut cached_sugg: CachedSuggestions = ui.data(|d| d.get_temp(sugg_id)).unwrap_or_default();
             if cached_sugg.word != clicked.word || cached_sugg.signature != ctx_signature {
                 cached_sugg = CachedSuggestions {
                     word: clicked.word.clone(),
@@ -2040,10 +2093,8 @@ impl<'t> SpellCheckTextEdit<'t> {
         // A single right-click menu carries every action: spelling suggestions /
         // grammar fixes for the issue under the pointer (if any), followed by the
         // standard Cut/Copy/Paste clipboard items (always present, enabled per
-        // selection/clipboard state). egui's context menu defaults to a narrow,
-        // button-sized width which truncates long suggestions; give it a sensible
-        // minimum.
-        const MENU_MIN_WIDTH: f32 = 220.0;
+        // selection/clipboard state). Its minimum width is `MENU_MIN_WIDTH`.
+        //
         // Set when a menu action edits the buffer directly (suggestion applied,
         // Undo, Cut, Delete). The inner `TextEdit` never sees those edits, so its
         // response comes back with `changed() == false`; we mark the returned
@@ -2052,7 +2103,7 @@ impl<'t> SpellCheckTextEdit<'t> {
         // delivered by egui as a real `Event::Paste` on the next frame and marks
         // the response changed on its own.)
         let mut menu_modified_text = false;
-        let menu = response.clone().context_menu(|ui| {
+        let menu = response.context_menu(|ui| {
             ui.set_min_width(MENU_MIN_WIDTH);
 
             // Full-width menu button, so long suggestions and every action row
@@ -2086,9 +2137,7 @@ impl<'t> SpellCheckTextEdit<'t> {
                     ui.spinner();
                     ui.label(egui::RichText::new("Checking…").weak().italics());
                     ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(
-                            SUGGESTION_POLL_INTERVAL_MS,
-                        ));
+                        .request_repaint_after(std::time::Duration::from_millis(SUGGESTION_POLL_INTERVAL_MS));
                 } else if sugg.is_empty() {
                     ui.label("(no suggestions)");
                 }
@@ -2158,8 +2207,7 @@ impl<'t> SpellCheckTextEdit<'t> {
                     if grammar.end <= cur_len
                         && self.text.is_char_boundary(grammar.start)
                         && self.text.is_char_boundary(grammar.end)
-                        && self.text.get(grammar.start..grammar.end)
-                            == Some(grammar.original.as_str())
+                        && self.text.get(grammar.start..grammar.end) == Some(grammar.original.as_str())
                     {
                         *self.text = replace_span(self.text, grammar.start, grammar.end, &to);
                         menu_modified_text = true;
@@ -2290,11 +2338,21 @@ fn suggestion_key(word: &str, signature: u64) -> u64 {
 }
 
 /// Replaces the byte range `[start, end)` of `text` with `to`.
+///
+/// Callers validate the range first. Should an invalid one (reversed, out of
+/// bounds or not on a char boundary) get through anyway, `text` is returned
+/// unchanged rather than panicking.
 fn replace_span(text: &str, start: usize, end: usize, to: &str) -> String {
-    let mut out = String::with_capacity(text.len() - (end - start) + to.len());
-    out.push_str(&text[..start]);
+    let (Some(before), Some(after)) = (text.get(..start), text.get(end..)) else {
+        return text.to_owned();
+    };
+    if start > end {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(before.len().saturating_add(to.len()).saturating_add(after.len()));
+    out.push_str(before);
     out.push_str(to);
-    out.push_str(&text[end..]);
+    out.push_str(after);
     out
 }
 
@@ -2302,12 +2360,8 @@ fn replace_span(text: &str, start: usize, end: usize, to: &str) -> String {
 /// surrounding text. Used by the suggestion context menu.
 fn replace_first_word(text: &str, from: &str, to: &str) -> String {
     for span in word_spans(text) {
-        if &text[span.start..span.end] == from {
-            let mut out = String::with_capacity(text.len() - from.len() + to.len());
-            out.push_str(&text[..span.start]);
-            out.push_str(to);
-            out.push_str(&text[span.end..]);
-            return out;
+        if text.get(span.start..span.end) == Some(from) {
+            return replace_span(text, span.start, span.end, to);
         }
     }
     text.to_owned()
@@ -2325,11 +2379,11 @@ fn replace_char_range(text: &str, start: usize, end: usize, ins: &str) -> (Strin
         .collect();
     let bs = offsets.get(start).copied().unwrap_or(text.len());
     let be = offsets.get(end).copied().unwrap_or(text.len());
-    let mut out = String::with_capacity(text.len() - (be - bs) + ins.len());
-    out.push_str(&text[..bs]);
-    out.push_str(ins);
-    out.push_str(&text[be..]);
-    (out, start + ins.chars().count())
+    // `bs` and `be` are char boundaries by construction.
+    (
+        replace_span(text, bs, be, ins),
+        start.saturating_add(ins.chars().count()),
+    )
 }
 
 /// Returns the `[start, end)` char-range substring of `text`, or `None` when the
@@ -2339,7 +2393,7 @@ fn char_slice(text: &str, start: usize, end: usize) -> Option<String> {
     if start > end || end > text.chars().count() {
         return None;
     }
-    Some(text.chars().skip(start).take(end - start).collect())
+    Some(text.chars().skip(start).take(end.saturating_sub(start)).collect())
 }
 
 /// Moves the text field's caret to a collapsed cursor at `char_index` by editing
@@ -2348,9 +2402,7 @@ fn char_slice(text: &str, start: usize, end: usize) -> Option<String> {
 fn set_caret(ui: &Ui, id: egui::Id, char_index: usize) {
     if let Some(mut state) = egui::widgets::text_edit::TextEditState::load(ui.ctx(), id) {
         let cursor = egui::text::CCursor::new(char_index);
-        state
-            .cursor
-            .set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(cursor)));
         state.store(ui.ctx(), id);
     }
 }
@@ -2363,10 +2415,7 @@ fn set_caret(ui: &Ui, id: egui::Id, char_index: usize) {
 /// what the user had selected.
 fn set_selection(ui: &Ui, id: egui::Id, start: usize, end: usize) {
     if let Some(mut state) = egui::widgets::text_edit::TextEditState::load(ui.ctx(), id) {
-        let range = egui::text::CCursorRange::two(
-            egui::text::CCursor::new(start),
-            egui::text::CCursor::new(end),
-        );
+        let range = egui::text::CCursorRange::two(egui::text::CCursor::new(start), egui::text::CCursor::new(end));
         state.cursor.set_char_range(Some(range));
         state.store(ui.ctx(), id);
     }
@@ -2399,8 +2448,13 @@ fn step_text_history(
     text: &mut String,
     step: fn(&mut History, &HistoryState) -> Option<HistoryState>,
 ) -> bool {
-    use egui::text::{CCursor, CCursorRange};
-    use egui::widgets::text_edit::TextEditState;
+    use egui::{
+        text::{
+            CCursor,
+            CCursorRange,
+        },
+        widgets::text_edit::TextEditState,
+    };
 
     let Some(mut state) = TextEditState::load(ui.ctx(), id) else {
         return false;
@@ -2434,9 +2488,7 @@ fn step_text_history(
 ///
 /// Returns `true` when the buffer was mutated.
 fn undo_text_edit(ui: &Ui, id: egui::Id, text: &mut String) -> bool {
-    step_text_history(ui, id, text, |history, current| {
-        history.undo(current).cloned()
-    })
+    step_text_history(ui, id, text, |history, current| history.undo(current).cloned())
 }
 
 /// Redoes the last undone edit to the field identified by `id` (Ctrl+Y /
@@ -2444,16 +2496,19 @@ fn undo_text_edit(ui: &Ui, id: egui::Id, text: &mut String) -> bool {
 ///
 /// Returns `true` when the buffer was mutated.
 fn redo_text_edit(ui: &Ui, id: egui::Id, text: &mut String) -> bool {
-    step_text_history(ui, id, text, |history, current| {
-        history.redo(current).cloned()
-    })
+    step_text_history(ui, id, text, |history, current| history.redo(current).cloned())
 }
 
 /// Selects the entire buffer of the field identified by `id`, like Ctrl+A, and
 /// re-focuses it so the highlight is visible after the menu closes.
 fn select_all_text(ui: &Ui, id: egui::Id, text: &str) {
-    use egui::text::{CCursor, CCursorRange};
-    use egui::widgets::text_edit::TextEditState;
+    use egui::{
+        text::{
+            CCursor,
+            CCursorRange,
+        },
+        widgets::text_edit::TextEditState,
+    };
 
     if let Some(mut state) = TextEditState::load(ui.ctx(), id) {
         let end = text.chars().count();
@@ -2483,12 +2538,7 @@ fn select_all_text(ui: &Ui, id: egui::Id, text: &str) {
 /// selection), so the caller can mark its response as changed. Paste is *not*
 /// reported: it arrives as a real `Event::Paste` on a later frame and the inner
 /// `TextEdit` marks its own response changed then.
-fn add_clipboard_items(
-    ui: &mut Ui,
-    text: &mut String,
-    snap: &ClipboardSnapshot,
-    id: egui::Id,
-) -> bool {
+fn add_clipboard_items(ui: &mut Ui, text: &mut String, snap: &ClipboardSnapshot, id: egui::Id) -> bool {
     let has_selection = !snap.selection.is_empty();
     let mut modified = false;
 
@@ -2499,9 +2549,7 @@ fn add_clipboard_items(
         )
         .clicked();
     if cut {
-        if char_slice(text, snap.sel_start, snap.sel_end).as_deref()
-            == Some(snap.selection.as_str())
-        {
+        if char_slice(text, snap.sel_start, snap.sel_end).as_deref() == Some(snap.selection.as_str()) {
             ui.ctx().copy_text(snap.selection.clone());
             let (new_text, caret) = replace_char_range(text, snap.sel_start, snap.sel_end, "");
             *text = new_text;
@@ -2538,14 +2586,10 @@ fn add_clipboard_items(
         // buffer — so egui's paste overwrites the selected range, as the user
         // expects.
         ui.memory_mut(|mem| mem.request_focus(id));
-        if has_selection
-            && char_slice(text, snap.sel_start, snap.sel_end).as_deref()
-                == Some(snap.selection.as_str())
-        {
+        if has_selection && char_slice(text, snap.sel_start, snap.sel_end).as_deref() == Some(snap.selection.as_str()) {
             set_selection(ui, id, snap.sel_start, snap.sel_end);
         }
-        ui.ctx()
-            .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
         ui.close();
     }
 
@@ -2559,9 +2603,7 @@ fn add_clipboard_items(
         // Like Cut but without touching the clipboard: drop the selection only
         // when the snapshot still matches the live buffer, then collapse the
         // caret where the text was removed.
-        if char_slice(text, snap.sel_start, snap.sel_end).as_deref()
-            == Some(snap.selection.as_str())
-        {
+        if char_slice(text, snap.sel_start, snap.sel_end).as_deref() == Some(snap.selection.as_str()) {
             let (new_text, caret) = replace_char_range(text, snap.sel_start, snap.sel_end, "");
             *text = new_text;
             set_caret(ui, id, caret);
@@ -2574,8 +2616,17 @@ fn add_clipboard_items(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::string_slice,
+    reason = "tests slice text by the byte spans the checker returned; a panic on a bad span \
+              is how the test reports the failure (same reasoning as the test allowances in \
+              clippy.toml)"
+)]
 mod tests {
     use super::*;
+
+    /// The expected value of an assertion that no words were returned.
+    const NO_WORDS: [&str; 0] = [];
 
     /// A check context with no personal/session words.
     fn ctx() -> CheckContext {
@@ -2588,7 +2639,10 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn background_worker_reports_suggestions() {
-        use std::time::{Duration, Instant};
+        use std::time::{
+            Duration,
+            Instant,
+        };
 
         // The context menu hands suggestion work to the background thread so the
         // UI never blocks on it. This asserts the round trip actually delivers a
@@ -2642,10 +2696,7 @@ mod tests {
         // The bundled dictionaries must parse. If this ever fails, a dictionary
         // artifact is corrupt and *all* spell-checking is silently off -- which
         // is exactly the failure mode this status API exists to make visible.
-        assert!(
-            dictionary().is_some(),
-            "embedded en_US dictionary must load"
-        );
+        assert!(dictionary().is_some(), "embedded en_US dictionary must load");
         // Build every enabled engine *synchronously*. This used to call
         // `prewarm()` and poll until the status left `NotLoaded` -- but the
         // `dictionary()` call above already sets it to `Ok`, so the poll exited
@@ -2856,10 +2907,8 @@ mod tests {
             // `SFX <flag> <cross> <number>` is the header form and declares the
             // flag; `SFX <flag> <cross> <strip> <add> <cond>` are the rules. Both
             // start with the flag in field 1, which is all this needs.
-            if (fields.first() == Some(&"SFX") || fields.first() == Some(&"PFX"))
-                && fields.len() >= 2
-            {
-                declared.insert(fields[1].to_string());
+            if (fields.first() == Some(&"SFX") || fields.first() == Some(&"PFX")) && fields.len() >= 2 {
+                declared.insert(fields[1].to_owned());
             }
         }
         assert!(
@@ -2929,10 +2978,7 @@ mod tests {
     #[cfg(feature = "medical-en")]
     #[test]
     fn medical_dictionary_loads() {
-        assert!(
-            medical_dictionary().is_some(),
-            "embedded medical dictionary must load"
-        );
+        assert!(medical_dictionary().is_some(), "embedded medical dictionary must load");
     }
 
     #[cfg(feature = "medical-en")]
@@ -2944,30 +2990,30 @@ mod tests {
         // shipped dictionary got wrong.
         let c = ctx();
 
-        // 1. Curated clinical abbreviations. The previous dictionary rejected
-        //    `DKA` while accepting `BAU`, `Sus` and `jealosy`.
+        // 1. Curated clinical abbreviations. The previous dictionary rejected `DKA` while accepting
+        //    `BAU`, `Sus` and `jealosy`.
         for abbr in [
             "DKA", "CBC", "NPO", "PRN", "TID", "HCV", "NICU", "G6P", "BM", "COPD", "WBC",
         ] {
             assert!(c.is_correct(abbr), "{abbr:?} must be accepted");
         }
 
-        // 2. Digit-bearing clinical tokens. The digit-preserving tokenizer is only
-        //    safe now that the dictionary has digit-bearing headwords (914 of them);
-        //    before the regeneration it had exactly one.
+        // 2. Digit-bearing clinical tokens. The digit-preserving tokenizer is only safe now that
+        //    the dictionary has digit-bearing headwords (947 of them); before the regeneration it
+        //    had exactly one.
         for token in ["HbA1c", "SpO2", "CD4", "CYP3A4", "B12", "brca1"] {
             assert!(c.is_correct(token), "{token:?} must be accepted");
         }
 
-        // 3. Lower-case clinical words. spellbook does not accept a lower-case
-        //    input for a capitalised headword, so the generator de-capitalises
-        //    instead of the runtime paying `check_lower_as_title`'s 1.4x.
+        // 3. Lower-case clinical words. spellbook does not accept a lower-case input for a
+        //    capitalised headword, so the generator de-capitalises instead of the runtime paying
+        //    `check_lower_as_title`'s 1.4x.
         for word in ["eclampsia", "hypospadias"] {
             assert!(c.is_correct(word), "{word:?} must be accepted");
         }
 
-        // 4. Curly apostrophe (U+2019), which is what dictation emits. Handled by
-        //    ICONV in medical.aff, so it needs the real affix file to prove.
+        // 4. Curly apostrophe (U+2019), which is what dictation emits. Handled by ICONV in
+        //    medical.aff, so it needs the real affix file to prove.
         assert!(
             c.is_correct("Tourette\u{2019}s"),
             "a typographic apostrophe must be accepted"
@@ -3006,6 +3052,45 @@ mod tests {
             tokens("gamma-delat").iter().any(|t| !c.is_correct(t)),
             "at least one half of \"gamma-delat\" must be flagged"
         );
+    }
+
+    #[cfg(feature = "medical-en")]
+    #[test]
+    fn obsolete_brand_names_are_accepted_but_not_their_typo_lookalikes() {
+        // RxNorm marks a brand obsolete when it leaves the market; clinicians keep
+        // writing the name, so the generator keeps those brands.
+        let c = ctx();
+        for brand in ["Vioxx", "Seldane", "Rezulin", "Baycol", "vioxx"] {
+            assert!(c.is_correct(brand), "{brand:?} must be accepted");
+        }
+        // But RxNorm's obsolete brands include names one keystroke from a current
+        // drug. Accepting them would stop that misspelling from being flagged, so
+        // the generator screens them out. Every one of these is a literal RxNorm
+        // obsolete brand name; checked through the real engine because the
+        // generator's screen is only a model of what the widget accepts.
+        for lookalike in [
+            "azinthromycin", // azithromycin
+            "ciproflaxacin", // ciprofloxacin
+            "citalopraam",   // citalopram
+            "capropril",     // captopril
+            "arisoprodol",   // carisoprodol
+            "carbodopa",     // carbidopa
+            "cyslosporine",  // cyclosporine
+            "detamethasone", // betamethasone
+            "Azinthromycin",
+        ] {
+            assert!(!c.is_correct(lookalike), "{lookalike:?} must be REJECTED");
+        }
+        // The real drugs they shadow stay accepted.
+        for drug in [
+            "azithromycin",
+            "ciprofloxacin",
+            "citalopram",
+            "captopril",
+            "carisoprodol",
+        ] {
+            assert!(c.is_correct(drug), "{drug:?} must be accepted");
+        }
     }
 
     #[cfg(feature = "medical-en")]
@@ -3065,10 +3150,7 @@ mod tests {
             ("pneumothoraces", "pneumothorax"), // SFX X  -x  -> -ces
             ("adenomas", "adenoma"),            // SFX S  (pre-existing)
         ] {
-            assert!(
-                dict.check(headword),
-                "headword {headword:?} must be present"
-            );
+            assert!(dict.check(headword), "headword {headword:?} must be present");
             assert!(
                 dict.check(inflected),
                 "{inflected:?} must be accepted as an affix expansion of {headword:?} \
@@ -3077,10 +3159,7 @@ mod tests {
         }
         // And the affix must not be a blanket accept: a form the rules do not
         // generate stays rejected.
-        assert!(
-            !dict.check("alveoluss"),
-            "a nonsense plural must stay rejected"
-        );
+        assert!(!dict.check("alveoluss"), "a nonsense plural must stay rejected");
     }
 
     #[test]
@@ -3090,10 +3169,7 @@ mod tests {
         warm_engines();
         assert!(dictionary().is_some(), "base dictionary must be built");
         #[cfg(feature = "medical-en")]
-        assert!(
-            medical_dictionary().is_some(),
-            "medical dictionary must be built"
-        );
+        assert!(medical_dictionary().is_some(), "medical dictionary must be built");
         #[cfg(feature = "grammar")]
         assert!(
             !grammar_spans("This is an test.").is_empty(),
@@ -3112,7 +3188,10 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn background_worker_reports_spans() {
-        use std::time::{Duration, Instant};
+        use std::time::{
+            Duration,
+            Instant,
+        };
 
         // Dispatch a check to the shared worker thread and confirm it delivers a
         // result tagged with the requested key that flags the misspelled word.
@@ -3143,11 +3222,7 @@ mod tests {
 
         assert_eq!(done_key, key, "result must carry the requested key");
         assert_eq!(done_text, TEXT, "result must carry the text it indexes");
-        let flagged: Vec<&str> = outcome
-            .spans
-            .iter()
-            .map(|s| &TEXT[s.start..s.end])
-            .collect();
+        let flagged: Vec<&str> = outcome.spans.iter().map(|s| &TEXT[s.start..s.end]).collect();
         assert_eq!(flagged, vec!["quik"], "worker should flag only 'quik'");
     }
 
@@ -3168,10 +3243,7 @@ mod tests {
     fn word_spans_skip_numbers_and_punctuation() {
         // Numbers and punctuation are skipped, including the hyphen.
         let text = "Take 2 tablets, twice-daily.";
-        let words: Vec<&str> = word_spans(text)
-            .into_iter()
-            .map(|s| &text[s.start..s.end])
-            .collect();
+        let words: Vec<&str> = word_spans(text).into_iter().map(|s| &text[s.start..s.end]).collect();
         assert_eq!(words, vec!["Take", "tablets", "twice", "daily"]);
     }
 
@@ -3239,20 +3311,14 @@ mod tests {
         let c = ctx();
         for text in ["well-being", "mother-in-law", "acute-on-chronic"] {
             for token in tokens(text) {
-                assert!(
-                    c.is_correct(token),
-                    "{text} -> {token:?} must not be flagged"
-                );
+                assert!(c.is_correct(token), "{text} -> {token:?} must not be flagged");
             }
         }
     }
 
     /// Helper: the token strings `word_spans` extracts from `text`.
     fn tokens(text: &str) -> Vec<&str> {
-        word_spans(text)
-            .into_iter()
-            .map(|s| &text[s.start..s.end])
-            .collect()
+        word_spans(text).into_iter().map(|s| &text[s.start..s.end]).collect()
     }
 
     #[test]
@@ -3269,17 +3335,14 @@ mod tests {
     fn bare_numbers_are_never_tokenized_or_flagged() {
         // A token must contain a letter. Vitals are full of bare numbers, and
         // flagging them would be pure noise.
-        assert!(tokens("38.4").is_empty());
-        assert!(tokens("120/80").is_empty());
-        assert!(tokens("99999").is_empty());
+        assert_eq!(tokens("38.4"), NO_WORDS);
+        assert_eq!(tokens("120/80"), NO_WORDS);
+        assert_eq!(tokens("99999"), NO_WORDS);
         assert_eq!(tokens("Temp 38.4 C"), vec!["Temp", "C"]);
         assert_eq!(tokens("BP 120/80"), vec!["BP"]);
         // And the whole note flags nothing when every word is spelled correctly.
         let text = "Temp 38.4 C, HR 110, BP 120/80.";
-        let flagged: Vec<&str> = tokens(text)
-            .into_iter()
-            .filter(|w| !is_correct(w))
-            .collect();
+        let flagged: Vec<&str> = tokens(text).into_iter().filter(|w| !is_correct(w)).collect();
         assert_eq!(flagged, Vec::<&str>::new(), "vitals must not be flagged");
     }
 
@@ -3294,19 +3357,10 @@ mod tests {
         assert_eq!(tokens("56714th"), vec!["56714th"]);
         assert_eq!(tokens("the 2nd degree"), vec!["the", "2nd", "degree"]);
         // The regression this fixes: a bare `th` is flagged, an ordinal is not.
-        assert!(
-            !is_correct("th"),
-            "bare 'th' is only-in-compound and should be flagged"
-        );
+        assert!(!is_correct("th"), "bare 'th' is only-in-compound and should be flagged");
         assert!(is_correct("56714th"), "the ordinal must check as a whole");
-        let flagged: Vec<&str> = tokens("56714th")
-            .into_iter()
-            .filter(|w| !is_correct(w))
-            .collect();
-        assert!(
-            flagged.is_empty(),
-            "ordinal must not be flagged: {flagged:?}"
-        );
+        let flagged: Vec<&str> = tokens("56714th").into_iter().filter(|w| !is_correct(w)).collect();
+        assert!(flagged.is_empty(), "ordinal must not be flagged: {flagged:?}");
     }
 
     #[test]
@@ -3332,10 +3386,7 @@ mod tests {
         let text = "Temp 38.4 C, HR 110, BP 120/80. Meds: lisinopril 10mg daily \
                     and metformin 500 mg BID. Follow up on the 56714th day. \
                     Dx 2nd degree burn on the 1st. Take 2 tablets.";
-        let flagged: Vec<&str> = tokens(text)
-            .into_iter()
-            .filter(|w| !is_correct(w))
-            .collect();
+        let flagged: Vec<&str> = tokens(text).into_iter().filter(|w| !is_correct(w)).collect();
         let digit_derived: Vec<&&str> = flagged
             .iter()
             .filter(|w| w.chars().any(|c| c.is_ascii_digit()))
@@ -3346,10 +3397,7 @@ mod tests {
         );
         // Specifically: the dose and ordinal constructs produce no flags.
         for fragment in ["10mg", "500 mg", "56714th", "2nd", "1st", "38.4", "120/80"] {
-            let f: Vec<&str> = tokens(fragment)
-                .into_iter()
-                .filter(|w| !is_correct(w))
-                .collect();
+            let f: Vec<&str> = tokens(fragment).into_iter().filter(|w| !is_correct(w)).collect();
             assert!(f.is_empty(), "{fragment:?} should flag nothing, got {f:?}");
         }
     }
@@ -3374,10 +3422,7 @@ mod tests {
                     "span {span:?} in {text:?} is not on char boundaries"
                 );
                 assert!(span.start < span.end, "span must be non-empty");
-                assert!(
-                    span.end <= text.len(),
-                    "span {span:?} runs past the end of {text:?}"
-                );
+                assert!(span.end <= text.len(), "span {span:?} runs past the end of {text:?}");
                 // Slicing must not panic.
                 let _ = &text[span.start..span.end];
             }
@@ -3398,11 +3443,7 @@ mod tests {
         let spans = word_spans(text);
         assert_eq!(spans.len(), 1, "the smart quote is not part of the word");
         assert_eq!(&text[spans[0].start..spans[0].end], "SpO2");
-        assert_eq!(
-            spans[0].start,
-            "“".len(),
-            "offset must skip the 3-byte quote"
-        );
+        assert_eq!(spans[0].start, "“".len(), "offset must skip the 3-byte quote");
         // A multibyte letter inside the token keeps the span contiguous.
         let text2 = "café 56714th";
         let t2: Vec<&str> = tokens(text2);
@@ -3412,10 +3453,7 @@ mod tests {
     #[test]
     fn apostrophes_kept_inside_words() {
         let text = "don't 'quoted'";
-        let words: Vec<&str> = word_spans(text)
-            .into_iter()
-            .map(|s| &text[s.start..s.end])
-            .collect();
+        let words: Vec<&str> = word_spans(text).into_iter().map(|s| &text[s.start..s.end]).collect();
         assert_eq!(words, vec!["don't", "quoted"]);
     }
 
@@ -3450,7 +3488,7 @@ mod tests {
     #[test]
     fn personal_words_are_accepted_case_insensitively() {
         let mut c = ctx();
-        c.personal.insert("zztestdrug".to_string());
+        c.personal.insert("zztestdrug".to_owned());
         assert!(c.is_correct("zztestdrug"));
         // Stored lower-cased; matching ignores case.
         assert!(c.is_correct("ZzTestDrug"));
@@ -3461,7 +3499,7 @@ mod tests {
     #[test]
     fn session_ignored_words_are_accepted() {
         let mut c = ctx();
-        c.ignored.insert("zzignoreme".to_string());
+        c.ignored.insert("zzignoreme".to_owned());
         assert!(c.is_correct("zzignoreme"));
         assert!(c.is_correct("ZZIGNOREME"));
     }
@@ -3470,12 +3508,8 @@ mod tests {
     fn context_signature_changes_with_added_words() {
         let base = ctx().signature();
         let mut c = ctx();
-        c.personal.insert("newword".to_string());
-        assert_ne!(
-            base,
-            c.signature(),
-            "adding a word must invalidate the span cache"
-        );
+        c.personal.insert("newword".to_owned());
+        assert_ne!(base, c.signature(), "adding a word must invalidate the span cache");
     }
 
     #[test]
@@ -3523,9 +3557,7 @@ mod tests {
         let med = medical_dictionary().expect("medical must load");
         let edit_only = |d: &Dictionary, w: &str| {
             let mut v = Vec::new();
-            d.suggester()
-                .with_ngram_suggestions(false)
-                .suggest(w, &mut v);
+            d.suggester().with_ngram_suggestions(false).suggest(w, &mut v);
             v
         };
         let mut proven = 0usize;
@@ -3537,7 +3569,7 @@ mod tests {
             }
             let truth = line.split('/').next().unwrap_or("").trim();
             let chars: Vec<char> = truth.chars().collect();
-            if chars.len() < 8 || !chars.iter().all(|c| c.is_ascii_alphabetic()) {
+            if chars.len() < 8 || !chars.iter().all(char::is_ascii_alphabetic) {
                 continue;
             }
             // Drop one interior character -- a plain "missing letter" typo.
@@ -3581,9 +3613,7 @@ mod tests {
         let med = medical_dictionary().unwrap();
         let edit_only = |d: &Dictionary, w: &str| {
             let mut v = Vec::new();
-            d.suggester()
-                .with_ngram_suggestions(false)
-                .suggest(w, &mut v);
+            d.suggester().with_ngram_suggestions(false).suggest(w, &mut v);
             v
         };
         for typo in ["recieve", "teh", "adress", "occured", "seperate"] {
@@ -3606,10 +3636,7 @@ mod tests {
         // And specifically: `recieve` must resolve to `receive`, not to anything
         // from the drug vocabulary.
         let fast = fast_suggest::suggest(base, med, "recieve").unwrap_or_default();
-        assert!(
-            fast.iter().any(|s| s == "receive"),
-            "expected 'receive', got {fast:?}"
-        );
+        assert!(fast.iter().any(|s| s == "receive"), "expected 'receive', got {fast:?}");
     }
 
     #[test]
@@ -3647,7 +3674,7 @@ mod tests {
         // re-checked after the cache is warm.
         let c = ctx();
         let mut memo = HashMap::new();
-        memo.insert("teh".to_string(), true); // pretend we already accepted it
+        memo.insert("teh".to_owned(), true); // pretend we already accepted it
         assert!(
             c.is_correct_memo("teh", &mut memo),
             "memo hit must be returned without re-checking the dictionary"
@@ -3710,13 +3737,13 @@ mod tests {
     fn underline_is_dropped_when_its_word_is_edited() {
         // Inside the word, and joined onto either end of it: the token changed,
         // so the old verdict no longer applies (the re-check decides).
-        assert!(rebased_words("the quik fox", "the quick fox").is_empty());
-        assert!(rebased_words("the quik fox", "the quikk fox").is_empty());
-        assert!(rebased_words("the quik fox", "the quiks fox").is_empty());
-        assert!(rebased_words("the quik fox", "the xquik fox").is_empty());
-        assert!(rebased_words("the quik fox", "the qquik fox").is_empty());
-        assert!(rebased_words("the quik fox", "thequik fox").is_empty());
-        assert!(rebased_words("the quik fox", "the quikfox").is_empty());
+        assert_eq!(rebased_words("the quik fox", "the quick fox"), NO_WORDS);
+        assert_eq!(rebased_words("the quik fox", "the quikk fox"), NO_WORDS);
+        assert_eq!(rebased_words("the quik fox", "the quiks fox"), NO_WORDS);
+        assert_eq!(rebased_words("the quik fox", "the xquik fox"), NO_WORDS);
+        assert_eq!(rebased_words("the quik fox", "the qquik fox"), NO_WORDS);
+        assert_eq!(rebased_words("the quik fox", "thequik fox"), NO_WORDS);
+        assert_eq!(rebased_words("the quik fox", "the quikfox"), NO_WORDS);
         // Punctuation beside it does not change the token.
         assert_eq!(rebased_words("the quik fox", "the quik, fox"), ["quik"]);
         assert_eq!(rebased_words("the quik fox", "the (quik fox"), ["quik"]);
@@ -3729,20 +3756,11 @@ mod tests {
             rebased_words(old, "so a quik brwn fox jumpd"),
             ["quik", "brwn", "jumpd"]
         );
-        assert_eq!(
-            rebased_words(old, "a quik brown fox jumpd"),
-            ["quik", "jumpd"]
-        );
+        assert_eq!(rebased_words(old, "a quik brown fox jumpd"), ["quik", "jumpd"]);
         // Two separate edits collapse into one changed region: what lies
         // between them is dropped, never misplaced.
-        assert_eq!(
-            rebased_words(old, "a quick brwn fox jumped"),
-            [] as [&str; 0]
-        );
-        assert_eq!(
-            rebased_words(old, "a quick brwn fox jumpd"),
-            ["brwn", "jumpd"]
-        );
+        assert_eq!(rebased_words(old, "a quick brwn fox jumped"), NO_WORDS);
+        assert_eq!(rebased_words(old, "a quick brwn fox jumpd"), ["brwn", "jumpd"]);
     }
 
     #[test]
@@ -3751,10 +3769,7 @@ mod tests {
         // The changed region must snap outwards to whole chars, on both sides.
         assert_eq!(rebased_words("é quik", "è quik"), ["quik"]);
         assert_eq!(rebased_words("quik é", "quik è"), ["quik"]);
-        assert_eq!(
-            rebased_words("→ quik → fox", "← quik ← fox"),
-            [] as [&str; 0]
-        );
+        assert_eq!(rebased_words("→ quik → fox", "← quik ← fox"), NO_WORDS);
         assert_eq!(rebased_words("quik → fox", "quik ← fox"), ["quik"]);
         assert_eq!(rebased_words("→ quik", "→ € quik"), ["quik"]);
         assert_eq!(rebased_words("ñ quik", "ññ quik"), ["quik"]);
@@ -3771,9 +3786,9 @@ mod tests {
         assert_eq!((remap.prefix, remap.old_end, remap.new_end), (2, 3, 2));
         assert_eq!(SpanRemap::between("same", "same"), None);
         // To and from empty, and a wholesale replacement.
-        assert!(rebased_words("the quik fox", "").is_empty());
-        assert!(rebased_words("", "the quik fox").is_empty());
-        assert!(rebased_words("the quik fox", "ZZZ").is_empty());
+        assert_eq!(rebased_words("the quik fox", ""), NO_WORDS);
+        assert_eq!(rebased_words("", "the quik fox"), NO_WORDS);
+        assert_eq!(rebased_words("the quik fox", "ZZZ"), NO_WORDS);
     }
 
     #[cfg(feature = "grammar")]
@@ -3782,10 +3797,7 @@ mod tests {
         let old = "This is an test of it.";
         let spans = grammar_spans(old);
         assert!(!spans.is_empty(), "expected a grammar lint in {old:?}");
-        let flagged: Vec<String> = spans
-            .iter()
-            .map(|g| old[g.start..g.end].to_owned())
-            .collect();
+        let flagged: Vec<String> = spans.iter().map(|g| old[g.start..g.end].to_owned()).collect();
         let mut cache = SpellCache {
             grammar_spans: spans,
             spans_text: old.into(),
@@ -3807,11 +3819,7 @@ mod tests {
     /// Runs one headless frame showing a multiline widget over `text`, feeding
     /// it `events`, and returns the widget id plus the text slices the painted
     /// galley underlines.
-    fn show_frame(
-        egui_ctx: &egui::Context,
-        text: &mut String,
-        events: Vec<egui::Event>,
-    ) -> (egui::Id, Vec<String>) {
+    fn show_frame(egui_ctx: &egui::Context, text: &mut String, events: Vec<egui::Event>) -> (egui::Id, Vec<String>) {
         show_frame_at(egui_ctx, text, events, None)
     }
 
@@ -3861,12 +3869,15 @@ mod tests {
 
     /// Stores a collapsed caret at char index `at` for the widget `id`.
     fn put_caret(egui_ctx: &egui::Context, id: egui::Id, at: usize) {
-        use egui::text::{CCursor, CCursorRange};
-        use egui::widgets::text_edit::TextEditState;
+        use egui::{
+            text::{
+                CCursor,
+                CCursorRange,
+            },
+            widgets::text_edit::TextEditState,
+        };
         let mut state = TextEditState::load(egui_ctx, id).unwrap_or_default();
-        state
-            .cursor
-            .set_char_range(Some(CCursorRange::one(CCursor::new(at))));
+        state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(at))));
         state.store(egui_ctx, id);
     }
 
@@ -3882,8 +3893,11 @@ mod tests {
 
     #[test]
     fn ctrl_z_undoes_the_edit_not_a_caret_move() {
-        use egui::widgets::text_edit::TextEditState;
-        use egui::{Key, Modifiers};
+        use egui::{
+            Key,
+            Modifiers,
+            widgets::text_edit::TextEditState,
+        };
 
         // Type, then move the caret (as a click would), each followed by a
         // pause long enough for egui to record an undo point. egui's history
@@ -3935,11 +3949,7 @@ mod tests {
         let caret = TextEditState::load(&egui_ctx, id)
             .and_then(|s| s.cursor.char_range())
             .expect("caret stored");
-        assert_eq!(
-            usize::from(caret.primary.index),
-            4,
-            "caret must not jump back"
-        );
+        assert_eq!(usize::from(caret.primary.index), 4, "caret must not jump back");
     }
 
     #[test]
@@ -3959,11 +3969,7 @@ mod tests {
         egui_ctx.memory_mut(|m| m.request_focus(id));
         put_caret(&egui_ctx, id, "the quik".len());
 
-        let (_, underlined) = show_frame(
-            &egui_ctx,
-            &mut text,
-            vec![egui::Event::Text("k".to_owned())],
-        );
+        let (_, underlined) = show_frame(&egui_ctx, &mut text, vec![egui::Event::Text("k".to_owned())]);
         assert_eq!(text, "the quikk fox");
         assert!(underlined.is_empty(), "the edited word is not underlined");
 
@@ -3980,14 +3986,8 @@ mod tests {
 
         let cache: SpellCache = egui_ctx.data(|d| d.get_temp(id)).expect("cache stored");
         let current = Some(cache_key_with_signature(&text, ctx().signature()));
-        assert_ne!(
-            cache.key, current,
-            "the cache must not claim this text is checked"
-        );
-        assert_eq!(
-            cache.pending_key, current,
-            "a re-check of it must be pending"
-        );
+        assert_ne!(cache.key, current, "the cache must not claim this text is checked");
+        assert_eq!(cache.pending_key, current, "a re-check of it must be pending");
         assert!(cache.needs_dispatch, "and still waiting to be dispatched");
     }
 
@@ -4053,10 +4053,7 @@ mod tests {
         let words: Vec<String> = stale
             .iter()
             .filter(|s| {
-                s.start < s.end
-                    && s.end <= len
-                    && text.is_char_boundary(s.start)
-                    && text.is_char_boundary(s.end)
+                s.start < s.end && s.end <= len && text.is_char_boundary(s.start) && text.is_char_boundary(s.end)
             })
             .map(|s| text[s.start..s.end].to_owned())
             .collect();
@@ -4069,10 +4066,7 @@ mod tests {
         // Classic article agreement mistake harper's curated linter catches.
         let text = "This is an test.";
         let spans = grammar_spans(text);
-        assert!(
-            !spans.is_empty(),
-            "grammar checker should flag 'an test', got no lints"
-        );
+        assert!(!spans.is_empty(), "grammar checker should flag 'an test', got no lints");
         // Every reported span must be a valid byte range into the source.
         for span in &spans {
             assert!(span.start < span.end, "span must be non-empty: {span:?}");
@@ -4125,10 +4119,7 @@ mod tests {
         let job = build_layout_job(text, &bad, TextFormat::default(), 100.0);
         assert_eq!(job.text, text);
         assert_eq!(job.sections.len(), 1);
-        assert_eq!(
-            job.sections[0].byte_range,
-            ByteIndex(0)..ByteIndex(text.len())
-        );
+        assert_eq!(job.sections[0].byte_range, ByteIndex(0)..ByteIndex(text.len()));
     }
 
     #[test]
@@ -4230,18 +4221,19 @@ mod tests {
             let start: usize = sorted.start.into();
             let end: usize = sorted.end.into();
             assert_eq!(start, 0, "selection must start at the beginning");
-            assert_eq!(
-                end,
-                text.chars().count(),
-                "selection must reach the end of the buffer"
-            );
+            assert_eq!(end, text.chars().count(), "selection must reach the end of the buffer");
         });
     }
 
     #[test]
     fn undo_reverts_last_edit() {
-        use egui::text::{CCursor, CCursorRange};
-        use egui::widgets::text_edit::TextEditState;
+        use egui::{
+            text::{
+                CCursor,
+                CCursorRange,
+            },
+            widgets::text_edit::TextEditState,
+        };
 
         egui::__run_test_ui(|ui| {
             let id = egui::Id::new("undo_test");
@@ -4252,9 +4244,7 @@ mod tests {
             let mut undoer = state.undoer();
             undoer.add_undo(&(CCursorRange::one(CCursor::new(5)), "hello".to_owned()));
             state.set_undoer(undoer);
-            state
-                .cursor
-                .set_char_range(Some(CCursorRange::one(CCursor::new(6))));
+            state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(6))));
             state.store(ui.ctx(), id);
 
             let mut text = "hello!".to_owned();

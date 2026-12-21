@@ -4,8 +4,8 @@
 text-editing widget with embedded Hunspell spelling dictionaries and optional
 grammar hints. It works without native FFI, runtime file access, or network
 access, which makes it suitable for desktop and WebAssembly applications (see
-[WebAssembly](#webassembly) for the small `getrandom` configuration the grammar
-feature needs on the web).
+[WebAssembly](#webassembly); the `getrandom` backend the default features need
+on the web is selected for you).
 
 [`SpellCheckTextEdit`] mirrors `egui::TextEdit`'s builder-style API while
 underlining misspelled words and offering suggestions in its context menu.
@@ -13,8 +13,8 @@ underlining misspelled words and offering suggestions in its context menu.
 This project began as a widget for a few personal medical projects, hence the 
 medical terminology and grammar hints.
 
-Screenshot in action (/examples/spellcheck_demo.rs)
-![Screenshot of program](/examples/screenshot.png)
+Screenshot in action (`examples/spellcheck_demo.rs`)
+![Screenshot of program](https://raw.githubusercontent.com/STocidlowski/egui_spellcheck/master/examples/screenshot.png)
 
 
 ## Example
@@ -48,19 +48,22 @@ back individually whatever you need.
   feature.
 - Grammar checks, enabled by default with the `grammar` feature.
 - No automatic text replacement: users explicitly select every suggestion.
+- An optional hold-to-dictate microphone control; see
+  [Optional hold-to-dictate](#optional-hold-to-dictate).
 
 ## Installation
 
 ```toml
 [dependencies]
-egui_spellcheck = "0.36.2"
+egui_spellcheck = "0.36.4"
 ```
 
-To omit the optional grammar engine:
+For a spelling-only widget, with no grammar engine, medical word list or fast
+suggestion index:
 
 ```toml
 [dependencies]
-egui_spellcheck = { version = "0.36.2", default-features = false }
+egui_spellcheck = { version = "0.36.4", default-features = false }
 ```
 
 ## Usage
@@ -80,6 +83,27 @@ fn note_editor(ui: &mut egui::Ui, note: &mut String) {
 
 Use `SpellCheckTextEdit::singleline` for a one-line field. The widget also
 implements `egui::Widget` when only an `egui::Response` is needed.
+
+## Optional hold-to-dictate
+
+Added in 0.36.3. An opt-in UI API; existing `show()` and `Widget` callers paint
+no microphone.
+
+```rust,ignore
+use egui_spellcheck::{DictationControl, SpellCheckTextEdit};
+let output = SpellCheckTextEdit::multiline(text)
+    .with_dictation(DictationControl::default())
+    .show(ui);
+// The host handles output.intent (Start, Finish, Cancel) after the text borrow ends.
+// output.editor preserves the full TextEditOutput, caret and galley.
+```
+
+The same wrapper accepts `singleline`. The microphone uses a fixed gutter, appears
+on field hover/focus, and stays visible during an active request. Hold the primary
+pointer or focused Space key, release to finish, Escape/focus loss to cancel.
+The host supplies availability and Starting/Recording/Processing feedback. It must
+also cancel capture when the editor disappears or its semantic target changes.
+This crate owns no microphone, credentials, networking, LLM or document storage.
 
 ## Demo application
 
@@ -101,14 +125,15 @@ the feature table below.
 | Feature | Default | Description |
 | --- | --- | --- |
 | `grammar` | Yes | Enables grammar hints through `harper-core`. Disable default features for spelling-only builds. |
-| `medical-en` | Yes | Adds the bundled medical dictionary to every widget. Costs 288,616 B of dictionary data in the binary, measured `grammar` → `grammar+medical-en` on the demo example (release, unstripped) — the same baseline as the total default-feature delta. |
-| `fast-suggest` | Yes | Replaces spellbook's O(N) ngram suggestion fallback with a precomputed SymSpell delete index over the medical vocabulary. Implies `medical-en`. ~172x faster on the medical suggestion path (763.9 ms → 4.4 ms for the 48-word benchmark corpus, i.e. ~15.9 ms → ~0.09 ms per word). Its cost is runtime, not size: ~14 MiB resident and a ~136 ms one-time index build that `prewarm()` absorbs. |
+| `medical-en` | Yes | Adds the bundled medical dictionary to every widget. Costs 316,928 B in the binary, measured `grammar` → `grammar+medical-en` on the demo example (release, unstripped) — the same baseline as the total default-feature delta. |
+| `fast-suggest` | Yes | Replaces spellbook's O(N) ngram suggestion fallback with a precomputed SymSpell delete index over the medical vocabulary. Implies `medical-en`. ~176x faster on the medical suggestion path (984.3 ms → 5.6 ms for the 48-word benchmark corpus, i.e. ~20.5 ms → ~0.12 ms per word). Its cost is runtime, not size: ~14 MiB resident and a ~136 ms one-time index build that `prewarm()` absorbs. |
 
-To build a spelling-only widget, or to pick features individually:
+To pick features individually, disable the defaults and name the ones you want.
+For example, grammar hints without the medical word list:
 
 ```toml
 [dependencies]
-egui_spellcheck = { version = "0.36.2", default-features = false, features = ["grammar"] }
+egui_spellcheck = { version = "0.36.4", default-features = false, features = ["grammar"] }
 ```
 
 > [!NOTE]
@@ -116,23 +141,26 @@ egui_spellcheck = { version = "0.36.2", default-features = false, features = ["g
 > default path runs spellbook's affix-aware edit pass and consults the SymSpell
 > index only when that pass finds nothing, which keeps the O(N) ngram scan out of
 > the hot path. On the medical corpus (`hybrid/medical/*`, 48 words per
-> iteration, measured 2026-12-08): spellbook's ngram fallback **763.9 ms**,
-> edit-pass-only 4.3 ms, and the default hybrid **4.4 ms** — about **172x**
-> faster than the fallback (~15.9 ms → ~0.09 ms per word).
-> Recall is effectively unchanged: top-8 recall of the ground-truth word over
-> 800 medical typos is **99.0%** for the hybrid against **99.1%** for the ngram
-> fallback (a 0.1-point difference on 800 samples is not distinguishable from
-> noise). Earlier figures of 94.8% vs 93.6% were measured against the *previous*
-> dictionary and no longer reproduce.
+> iteration, measured 2026-12-21 on the shipped 30,257-entry dictionary):
+> spellbook's ngram fallback **984.3 ms**, edit-pass-only 6.0 ms, and the
+> default hybrid **5.6 ms** — about **176x** faster than the fallback
+> (~20.5 ms → ~0.12 ms per word).
+> Recall is unchanged: top-8 recall of the ground-truth word over 800 medical
+> typos is **98.9%** for the hybrid and **98.9%** for the ngram fallback, against
+> 98.1% for the edit pass alone.
 >
 > If you enable `medical-en` *without* `fast-suggest`, you get that ngram
 > fallback instead. It scans the whole word list, so its cost grows with
-> dictionary size: the 2026-12-08 regeneration is 8% larger (25,703 → 27,756
-> entries) and made short medical misspellings about **35% slower** on that path
-> (~55 ms → ~74 ms for a 12-word batch, `suggest/medical/1-4`). Suggestions are
-> computed off the UI thread, so typing never stalls, but the context menu fills
-> in later. Disabling `fast-suggest` only makes sense if ~14 MiB of resident
-> index is unwelcome in your process.
+> dictionary size: the published 0.36.3 list had 25,703 entries and this one has
+> 30,257, and the fallback's cost on the benchmark corpus rose from 763.9 ms on
+> an intermediate 27,756-entry build to 984.3 ms on the shipped one.
+> Suggestions are computed off the UI thread, so typing never stalls, but the
+> context menu fills in later. Disabling `fast-suggest` only makes sense if
+> ~14 MiB of resident index is unwelcome in your process.
+>
+> The ~14 MiB resident size and the ~136 ms index build time quoted here and
+> below were measured on that 27,756-entry intermediate build and have not been
+> re-measured on the shipped dictionary, which is 9.0% larger.
 
 > [!WARNING]
 > **Benchmark units differ.** `suggest/medical/<bucket>` in
@@ -258,7 +286,7 @@ Two details worth knowing, both verified against `getrandom` 0.3.4:
 ## License
 
 The `egui_spellcheck` **source code** is licensed under the
-[Mozilla Public License 2.0](https://github.com/stocidlowski/egui_spellcheck/blob/main/LICENSE)
+[Mozilla Public License 2.0](https://github.com/STocidlowski/egui_spellcheck/blob/master/LICENSE)
 (`MPL-2.0`), a file-level copyleft
 license: modifications to MPL-covered files must be shared under the MPL, but
 the crate can be combined with proprietary code in a larger work.
@@ -272,13 +300,21 @@ MPL-2.0 code. Full provenance and the applicable licenses are documented in
 
 - **`en_US`** Hunspell dictionary — WordNet 2.1 / SCOWL based; see the included
   license files.
-- **`medical`** word list — **generated** from the **UMLS Metathesaurus**. The
-  publicly bundled build uses only freely redistributable sources (**RxNorm**,
-  **ICD-10-CM**, **HPO**), each with its required attribution. Restrictively
-  licensed UMLS sources such as **SNOMED CT** and **MedDRA** are deliberately
+- **`medical`** word list — **generated**, not hand-maintained. The bundled
+  build draws on three sources, each with its attribution in the notices:
+  - **RxNorm** and **HPO** (Human Phenotype Ontology), read from the **UMLS
+    Metathesaurus**. Only UMLS sources at restriction level 0 ("Category 0") are
+    used, and the generator enforces that against the release's own source
+    table rather than taking it on trust.
+  - **ICD-10-CM**, read directly from the **CDC/NCHS** release, never through
+    UMLS (the UMLS copy carries Category 4 / 3 restrictions).
+
+  Restrictively licensed UMLS sources such as **SNOMED CT** and **MedDRA** are
   excluded from the published dictionary; they can be added only via the
   generator's `--include-licensed` switch for personal / authorized use, and a
-  dictionary built that way must not be redistributed.
+  dictionary built that way must not be redistributed. The notices also record
+  the conditions that still apply to a level 0 source: the general terms of the
+  UMLS licence, and HPO's own licence terms.
 
 ## Development
 
@@ -289,6 +325,9 @@ cargo +nightly fmt
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 cargo test --no-default-features
+cargo test --no-default-features --features medical-en
+cargo clippy --target wasm32-unknown-unknown --lib --no-default-features -- -D warnings
+cargo clippy --target wasm32-unknown-unknown --lib --all-features -- -D warnings
 ```
 
 ### Publish
@@ -302,24 +341,3 @@ Publish - Once you publish a version, you cannot delete it or overwrite the code
 ```sh
 cargo publish
 ```
-
-## Optional hold-to-dictate (0.36.3)
-
-GUI compatibility remains egui/eframe 0.36.2. This crate's own patch version adds
-an opt-in UI API; existing `show()` and `Widget` callers paint no microphone.
-
-```rust,ignore
-use egui_spellcheck::{DictationControl, SpellCheckTextEdit};
-let output = SpellCheckTextEdit::multiline(text)
-    .with_dictation(DictationControl::default())
-    .show(ui);
-// The host handles output.intent (Start, Finish, Cancel) after the text borrow ends.
-// output.editor preserves the full TextEditOutput, caret and galley.
-```
-
-The same wrapper accepts `singleline`. The microphone uses a fixed gutter, appears
-on field hover/focus, and stays visible during an active request. Hold the primary
-pointer or focused Space key, release to finish, Escape/focus loss to cancel.
-The host supplies availability and Starting/Recording/Processing feedback. It must
-also cancel capture when the editor disappears or its semantic target changes.
-This crate owns no microphone, credentials, networking, LLM or document storage.

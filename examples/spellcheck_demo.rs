@@ -63,9 +63,7 @@ impl eframe::App for SpellcheckDemo {
             #[cfg(feature = "medical-en")]
             ui.small("Medical terminology is enabled for this build.");
             #[cfg(not(feature = "medical-en"))]
-            ui.small(
-                "Medical terminology is disabled. Run with `--features medical-en` to enable it.",
-            );
+            ui.small("Medical terminology is disabled. Run with `--features medical-en` to enable it.");
         });
     }
 }

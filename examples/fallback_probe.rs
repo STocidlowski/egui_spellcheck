@@ -1,7 +1,12 @@
 //! Targeted safety probe: for inputs the edit pass cannot resolve at all, what
-//! does a medical-only SymSpell index offer? These are words chosen to be far
+//! does a medical-only `SymSpell` index offer? These are words chosen to be far
 //! from any dictionary entry, which is where a fuzzy index is most likely to
 //! invent something.
+#![expect(clippy::print_stdout, reason = "a measurement tool: its report is the stdout output")]
+#![expect(
+    clippy::unwrap_used,
+    reason = "a one-off measurement tool should abort loudly if a bundled dictionary fails to parse"
+)]
 
 use spellbook::Dictionary;
 
@@ -34,14 +39,9 @@ fn main() {
         "aspirn",
     ];
     let mut out = Vec::new();
-    println!(
-        "{:<14} {:>10}  fallback(medical-index) output",
-        "input", "editpass"
-    );
+    println!("{:<14} {:>10}  fallback(medical-index) output", "input", "editpass");
     for p in &probes {
-        base.suggester()
-            .with_ngram_suggestions(false)
-            .suggest(p, &mut out);
+        base.suggester().with_ngram_suggestions(false).suggest(p, &mut out);
         let edit_n = out.len();
         out.clear();
         let med: Vec<String> = if edit_n == 0 {
@@ -57,7 +57,7 @@ fn main() {
             p,
             edit_n,
             if med.is_empty() {
-                "—".to_string()
+                "—".to_owned()
             } else {
                 format!("{med:?}")
             }

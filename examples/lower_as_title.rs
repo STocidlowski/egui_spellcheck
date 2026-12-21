@@ -7,33 +7,56 @@
 //!
 //! Three questions, in order:
 //!
-//! 1. **Settable from this crate?** Yes: `Dictionary::checker()` returns a
-//!    `Checker` with a builder `check_lower_as_title(bool)`. `Dictionary::check`
-//!    does not expose it, so callers must go through `checker()`.
+//! 1. **Settable from this crate?** Yes: `Dictionary::checker()` returns a `Checker` with a builder
+//!    `check_lower_as_title(bool)`. `Dictionary::check` does not expose it, so callers must go
+//!    through `checker()`.
 //! 2. **How many false flags does it remove?** Counted on a real corpus.
-//! 3. **How many real misspellings does it wrongly ACCEPT?** This is the number
-//!    that matters for a clinical tool: a missed correction is worse than an
-//!    extra squiggle. Measured by taking genuine misspellings (typos derived from
-//!    dictionary words) and counting how many flip from correctly-flagged to
-//!    wrongly-accepted purely because of the lowercase-as-title rule.
+//! 3. **How many real misspellings does it wrongly ACCEPT?** This is the number that matters for a
+//!    clinical tool: a missed correction is worse than an extra squiggle. Measured by taking
+//!    genuine misspellings (typos derived from dictionary words) and counting how many flip from
+//!    correctly-flagged to wrongly-accepted purely because of the lowercase-as-title rule.
+#![expect(clippy::print_stdout, reason = "a measurement tool: its report is the stdout output")]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a one-off measurement tool should abort loudly on a missing corpus or bad dictionary"
+)]
+#![expect(
+    clippy::string_slice,
+    reason = "slice bounds come from `char_indices`, so they are always char boundaries"
+)]
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    reason = "counts bounded by the corpus size, converted to signed deltas and float percentages for display"
+)]
+#![expect(
+    clippy::too_many_lines,
+    reason = "a linear measurement script; splitting `main` would not make it clearer"
+)]
 
 use spellbook::Dictionary;
-use std::collections::HashSet;
-use std::io::BufRead as _;
+use std::{
+    collections::HashSet,
+    io::BufRead as _,
+};
 
 #[path = "../benches/common/mod.rs"]
 mod common;
-use common::{Sample, build_corpus, dic_words};
+use common::{
+    Sample,
+    build_corpus,
+    dic_words,
+};
 
 fn main() {
-    let path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "/tmp/corpus.txt".to_string());
-    let corpus: Vec<String> =
-        std::io::BufReader::new(std::fs::File::open(&path).expect("cannot open corpus"))
-            .lines()
-            .map(|l| l.unwrap())
-            .collect();
+    let path = std::env::args().nth(1).unwrap_or_else(|| "/tmp/corpus.txt".to_owned());
+    let corpus: Vec<String> = std::io::BufReader::new(std::fs::File::open(&path).expect("cannot open corpus"))
+        .lines()
+        .map(|l| l.unwrap())
+        .collect();
 
     let en = Dictionary::new(common::EN_US_AFF, common::EN_US_DIC).unwrap();
     let med = Dictionary::new(common::MEDICAL_AFF, common::MEDICAL_DIC).unwrap();
@@ -41,8 +64,8 @@ fn main() {
     // ---- 1. settable? ------------------------------------------------------
     let probe = "eclampsia";
     let plain = en.check(probe) || med.check(probe);
-    let titled = en.checker().check_lower_as_title(true).check(probe)
-        || med.checker().check_lower_as_title(true).check(probe);
+    let titled =
+        en.checker().check_lower_as_title(true).check(probe) || med.checker().check_lower_as_title(true).check(probe);
     println!("=== 1. settable ===");
     println!("  {probe}: plain={plain} lower_as_title={titled}");
 
@@ -60,7 +83,7 @@ fn main() {
                     (false, Some(s)) => {
                         let t = line[s..i].trim_matches(|c| c == '\'' || c == '\u{2019}');
                         if !t.is_empty() {
-                            out.push(t.to_string());
+                            out.push(t.to_owned());
                         }
                         start = None;
                     }
@@ -70,7 +93,7 @@ fn main() {
             if let Some(s) = start {
                 let t = line[s..].trim_matches(|c| c == '\'' || c == '\u{2019}');
                 if !t.is_empty() {
-                    out.push(t.to_string());
+                    out.push(t.to_owned());
                 }
             }
         }
@@ -80,10 +103,13 @@ fn main() {
     let mut plain_bad = 0usize;
     let mut titled_bad = 0usize;
     let mut fixed: Vec<String> = Vec::new();
+    #[expect(
+        clippy::iter_over_hash_type,
+        reason = "the counts do not depend on order, and `fixed` is only an arbitrary sample"
+    )]
     for t in &uniq {
         let p = en.check(t) || med.check(t);
-        let q = en.checker().check_lower_as_title(true).check(t)
-            || med.checker().check_lower_as_title(true).check(t);
+        let q = en.checker().check_lower_as_title(true).check(t) || med.checker().check_lower_as_title(true).check(t);
         if !p {
             plain_bad += tokens.iter().filter(|x| *x == t).count();
         }
@@ -158,7 +184,7 @@ fn main() {
     let mut acc = 0usize;
     for _ in 0..iters {
         for w in &probe_words {
-            acc += (en.check(w) || med.check(w)) as usize;
+            acc += usize::from(en.check(w) || med.check(w));
         }
     }
     let plain_us = t.elapsed().as_secs_f64() * 1e6 / (iters * probe_words.len()) as f64;
@@ -166,8 +192,9 @@ fn main() {
     let mut acc2 = 0usize;
     for _ in 0..iters {
         for w in &probe_words {
-            acc2 += (en.checker().check_lower_as_title(true).check(w)
-                || med.checker().check_lower_as_title(true).check(w)) as usize;
+            acc2 += usize::from(
+                en.checker().check_lower_as_title(true).check(w) || med.checker().check_lower_as_title(true).check(w),
+            );
         }
     }
     let titled_us = t.elapsed().as_secs_f64() * 1e6 / (iters * probe_words.len()) as f64;
