@@ -697,6 +697,105 @@ struct ColoredSpan {
     start: usize,
     end: usize,
     color: Color32,
+    /// `true` for a spelling span (exactly one token), `false` for a grammar
+    /// span. Only matters to [`SpanRemap::map`], which drops a token span when
+    /// an edit right beside it has joined more letters onto the word.
+    is_word: bool,
+}
+
+/// Carries byte ranges computed against one version of a text over to a later
+/// version of it.
+///
+/// Check results lag the buffer: the check is debounced and (on native) runs on
+/// a worker thread, so the widget routinely paints spans that were computed for
+/// an older text. Painted at their old byte offsets, the underlines stay put
+/// while the words they belong to move, so typing ahead of a flagged word makes
+/// its underline appear to slide left off it. This maps each old range to where
+/// the same bytes now sit.
+///
+/// The two texts are diffed as a single contiguous edit: everything outside
+/// their common prefix and common suffix is "the changed region". That is exact
+/// for one insertion, deletion, paste or replacement, and a safe
+/// over-approximation for several scattered edits (spans between them are
+/// dropped until the re-check lands, never misplaced). It is derived from the
+/// texts alone, not from the caret or input events, so undo, dictation and
+/// host-side mutation of the buffer are covered the same way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpanRemap {
+    /// Length of the common prefix: where the changed region starts in both texts.
+    prefix: usize,
+    /// End of the changed region in the old text.
+    old_end: usize,
+    /// End of the changed region in the new text.
+    new_end: usize,
+}
+
+impl SpanRemap {
+    /// The remap from `old` to `new`, or `None` when they are identical (every
+    /// range is already correct).
+    fn between(old: &str, new: &str) -> Option<Self> {
+        if old == new {
+            return None;
+        }
+        let (ob, nb) = (old.as_bytes(), new.as_bytes());
+        let mut prefix = ob.iter().zip(nb).take_while(|(a, b)| a == b).count();
+        // Two different chars can share leading bytes; back off to a boundary.
+        // (The bytes before `prefix` are identical, so a boundary in `old` is a
+        // boundary in `new` as well. The same holds for the suffix below.)
+        while !old.is_char_boundary(prefix) {
+            prefix -= 1;
+        }
+        // The suffix may not reach back into the prefix ("aa" -> "aaa").
+        let max_suffix = ob.len().min(nb.len()) - prefix;
+        let mut suffix = ob
+            .iter()
+            .rev()
+            .zip(nb.iter().rev())
+            .take(max_suffix)
+            .take_while(|(a, b)| a == b)
+            .count();
+        while !old.is_char_boundary(ob.len() - suffix) {
+            suffix -= 1;
+        }
+        Some(Self {
+            prefix,
+            old_end: ob.len() - suffix,
+            new_end: nb.len() - suffix,
+        })
+    }
+
+    /// Where the old range `start..end` sits in `new` (the text this remap was
+    /// built towards), or `None` if the edit changed it.
+    ///
+    /// Ranges before the changed region are unmoved, ranges after it shift by
+    /// the length difference, and ranges overlapping it are dropped: that text
+    /// changed, and the pending re-check decides afresh. With `is_word`, a range
+    /// that merely *touches* the changed region is also dropped when the
+    /// neighbouring character is now a word character, because the token has
+    /// grown (`teh` -> `tehn`) and underlining part of a word is wrong.
+    fn map(&self, new: &str, start: usize, end: usize, is_word: bool) -> Option<(usize, usize)> {
+        if end <= self.prefix {
+            let grown = is_word
+                && end == self.prefix
+                && new
+                    .get(end..)
+                    .and_then(|rest| rest.chars().next())
+                    .is_some_and(is_word_char);
+            (!grown).then_some((start, end))
+        } else if start >= self.old_end {
+            let start = start - self.old_end + self.new_end;
+            let end = end - self.old_end + self.new_end;
+            let grown = is_word
+                && start == self.new_end
+                && new
+                    .get(..start)
+                    .and_then(|before| before.chars().next_back())
+                    .is_some_and(is_word_char);
+            (!grown).then_some((start, end))
+        } else {
+            None
+        }
+    }
 }
 
 /// Builds a [`LayoutJob`] for `text` where misspelled `spans` get a red
@@ -716,6 +815,7 @@ fn build_layout_job(
             start: s.start,
             end: s.end,
             color: SPELL_UNDERLINE_COLOR,
+            is_word: true,
         })
         .collect();
     build_layout_job_colored(text, &colored, base, wrap_width)
@@ -953,12 +1053,18 @@ const SUGGESTION_POLL_INTERVAL_MS: u64 = 50;
 /// field once the debounce window elapses.
 #[derive(Clone, Default)]
 struct SpellCache {
-    /// Key (text + context) that `spans` were last computed for.
-    key: u64,
+    /// Key (text + context) that `spans` are a complete check of. `None` when
+    /// they are not a complete check of any text: nothing has been checked yet,
+    /// or [`SpellCache::rebase`] had to drop a span an edit touched.
+    key: Option<u64>,
     spans: Vec<WordSpan>,
+    /// The text `spans` (and `grammar_spans`) are byte ranges into. Normally the
+    /// text as of the last frame; see [`SpellCache::rebase`]. An `Arc` because
+    /// the cache is cloned in and out of egui's temp storage every frame.
+    spans_text: std::sync::Arc<str>,
     /// Key currently awaiting a debounced recompute. May differ from `key`
     /// while the user is mid-edit; equals `key` once the check has caught up.
-    pending_key: u64,
+    pending_key: Option<u64>,
     /// Time (egui `input.time`, seconds) at which `pending_key` was first seen.
     /// The recheck runs once `now - pending_since >= SPELLCHECK_DEBOUNCE_SECS`.
     pending_since: f64,
@@ -979,6 +1085,57 @@ struct SpellCache {
     /// after the request is dispatched so we never spam the worker every frame.
     /// Unused on `wasm32`, where the check runs synchronously.
     needs_dispatch: bool,
+}
+
+impl SpellCache {
+    /// Moves the cached spans from the text they index (`spans_text`) onto
+    /// `text`, so they keep pointing at the same words after an edit; spans the
+    /// edit changed are dropped (see [`SpanRemap`]). Returns whether anything
+    /// changed.
+    ///
+    /// When nothing is dropped `key` is left alone: it records which text was
+    /// last *checked*, and the edited text gets its own check because its key
+    /// differs. Dropping a span is different. The cache then no longer holds a
+    /// complete check of *any* text, including the one `key` names, and the
+    /// user can get back to that text without a re-check ever being due: type
+    /// a letter onto a flagged word, then backspace it. The dropped underline
+    /// would be gone for good. So a drop clears `key` and `pending_key`, which
+    /// makes the widget schedule a fresh check of whatever the text is next.
+    fn rebase(&mut self, text: &str) -> bool {
+        let Some(remap) = SpanRemap::between(&self.spans_text, text) else {
+            return false;
+        };
+        #[cfg(feature = "grammar")]
+        let before = self.spans.len() + self.grammar_spans.len();
+        #[cfg(not(feature = "grammar"))]
+        let before = self.spans.len();
+        self.spans = self
+            .spans
+            .iter()
+            .filter_map(|s| remap.map(text, s.start, s.end, true))
+            .map(|(start, end)| WordSpan { start, end })
+            .collect();
+        #[cfg(feature = "grammar")]
+        self.grammar_spans
+            .retain_mut(|g| match remap.map(text, g.start, g.end, false) {
+                Some((start, end)) => {
+                    g.start = start;
+                    g.end = end;
+                    true
+                }
+                None => false,
+            });
+        #[cfg(feature = "grammar")]
+        let after = self.spans.len() + self.grammar_spans.len();
+        #[cfg(not(feature = "grammar"))]
+        let after = self.spans.len();
+        if after < before {
+            self.key = None;
+            self.pending_key = None;
+        }
+        self.spans_text = std::sync::Arc::from(text);
+        true
+    }
 }
 
 fn hash_text(text: &str) -> u64 {
@@ -1059,6 +1216,10 @@ mod background {
     /// computed for so the UI can tell whether it still matches the on-screen text.
     struct Completed {
         key: u64,
+        /// The text the outcome's byte ranges index. By the time the result is
+        /// adopted the buffer has usually moved on, and the widget needs this to
+        /// carry the ranges over to the current text.
+        text: String,
         outcome: CheckOutcome,
     }
 
@@ -1109,6 +1270,7 @@ mod background {
                         req.id,
                         Completed {
                             key: req.key,
+                            text: req.text,
                             outcome,
                         },
                     );
@@ -1126,13 +1288,13 @@ mod background {
     }
 
     /// Take the most recent completed outcome for `id`, if any, along with the
-    /// key it was computed for.
-    pub(super) fn take(id: u64) -> Option<(u64, CheckOutcome)> {
+    /// key and the text it was computed for.
+    pub(super) fn take(id: u64) -> Option<(u64, String, CheckOutcome)> {
         results()
             .lock()
             .expect("spellcheck results mutex poisoned")
             .remove(&id)
-            .map(|c| (c.key, c.outcome))
+            .map(|c| (c.key, c.text, c.outcome))
     }
 
     // ---------------------------------------------------------------------
@@ -1361,6 +1523,32 @@ impl<'t> SpellCheckTextEdit<'t> {
             .id_salt
             .map_or_else(|| ui.next_auto_id(), |salt| ui.make_persistent_id(salt));
 
+        // Undo/redo are handled here rather than left to the inner `TextEdit`,
+        // so one press always steps to a different *text* (see
+        // `step_text_history`). The key event is consumed so egui does not also
+        // act on it. The redo shortcuts are consumed first: egui matches
+        // modifiers "logically", so Ctrl+Z would otherwise also claim
+        // Ctrl+Shift+Z.
+        let mut key_modified_text = false;
+        if self.interactive && ui.memory(|m| m.has_focus(id)) {
+            use egui::{Key, KeyboardShortcut, Modifiers};
+            let redo_z = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+            let redo_y = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
+            let undo = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
+            let (redo_presses, undo_presses) = ui.input_mut(|i| {
+                let redo = i.count_and_consume_key(redo_z.modifiers, redo_z.logical_key)
+                    + i.count_and_consume_key(redo_y.modifiers, redo_y.logical_key);
+                let undo = i.count_and_consume_key(undo.modifiers, undo.logical_key);
+                (redo, undo)
+            });
+            for _ in 0..undo_presses {
+                key_modified_text |= undo_text_edit(ui, id, self.text);
+            }
+            for _ in 0..redo_presses {
+                key_modified_text |= redo_text_edit(ui, id, self.text);
+            }
+        }
+
         // Assemble the check context (base dictionary + feature-selected
         // medical list + the user's persisted personal words + this session's
         // ignored words).
@@ -1389,10 +1577,13 @@ impl<'t> SpellCheckTextEdit<'t> {
         // Adopt any completed background result for this widget (native only).
         // We adopt it even when its key no longer matches the on-screen text:
         // showing slightly stale spans beats showing none, and the dispatch
-        // logic below immediately re-checks the current text if needed.
+        // logic below immediately re-checks the current text if needed. The
+        // result's own text comes with it so the `rebase` below can carry its
+        // spans over to whatever the buffer holds by now.
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((done_key, outcome)) = background::take(id.value()) {
-            cache.key = done_key;
+        if let Some((done_key, done_text, outcome)) = background::take(id.value()) {
+            cache.key = Some(done_key);
+            cache.spans_text = done_text.into();
             cache.spans = outcome.spans;
             #[cfg(feature = "grammar")]
             {
@@ -1401,12 +1592,21 @@ impl<'t> SpellCheckTextEdit<'t> {
             ui.data_mut(|d| d.insert_temp(id, cache.clone()));
         }
 
-        if cache.key != current_key {
+        // The cached spans may index an older text: a background result that
+        // took a while, or a buffer the host changed between frames. Move them
+        // onto the current text so each underline stays under its own word
+        // instead of under whatever now occupies its old byte offsets. Done
+        // before the scheduling below, which must see it if a span was dropped.
+        if cache.rebase(self.text) {
+            ui.data_mut(|d| d.insert_temp(id, cache.clone()));
+        }
+
+        if cache.key != Some(current_key) {
             // The text/context differs from what we last checked. (Re)start the
             // idle window whenever the pending target changes, and flag that the
             // new target still needs to be handed to the checker.
-            if cache.pending_key != current_key {
-                cache.pending_key = current_key;
+            if cache.pending_key != Some(current_key) {
+                cache.pending_key = Some(current_key);
                 cache.pending_since = now;
                 cache.needs_dispatch = true;
                 ui.data_mut(|d| d.insert_temp(id, cache.clone()));
@@ -1433,9 +1633,10 @@ impl<'t> SpellCheckTextEdit<'t> {
                 // (the single browser thread pays the cost here).
                 #[cfg(target_arch = "wasm32")]
                 {
-                    cache.key = current_key;
+                    cache.key = Some(current_key);
                     cache.needs_dispatch = false;
                     let outcome = compute_check(self.text, &ctx, &mut cache.memo);
+                    cache.spans_text = self.text.as_str().into();
                     cache.spans = outcome.spans;
                     #[cfg(feature = "grammar")]
                     {
@@ -1450,6 +1651,11 @@ impl<'t> SpellCheckTextEdit<'t> {
                     .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
             }
         }
+
+        // The text the spans index as `show` begins. egui applies this frame's
+        // keystrokes *inside* `TextEdit::show`, before it calls the layouter, so
+        // the layouter needs this to remap once more against what it is handed.
+        let spans_text = cache.spans_text.clone();
 
         // Base format derived from the requested (or default) font + color.
         let font_id = self
@@ -1471,6 +1677,7 @@ impl<'t> SpellCheckTextEdit<'t> {
             start: s.start,
             end: s.end,
             color: SPELL_UNDERLINE_COLOR,
+            is_word: true,
         });
         #[cfg(feature = "grammar")]
         let colored: Vec<ColoredSpan> = {
@@ -1479,6 +1686,7 @@ impl<'t> SpellCheckTextEdit<'t> {
                 start: g.start,
                 end: g.end,
                 color: GRAMMAR_UNDERLINE_COLOR,
+                is_word: false,
             }));
             colored.sort_by_key(|s| s.start);
             colored
@@ -1525,8 +1733,25 @@ impl<'t> SpellCheckTextEdit<'t> {
         };
         let selection_bg_color = ui.visuals().selection.bg_fill;
         let mut layouter = move |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-            let mut job =
-                build_layout_job_colored(buf.as_str(), &colored, base_format.clone(), wrap_width);
+            let text = buf.as_str();
+            // Usually `text` is what the spans index and they are used as-is.
+            // On a frame with an edit it is already the *new* text, so shift
+            // the spans across that edit rather than paint them a frame stale.
+            let remapped: Vec<ColoredSpan>;
+            let spans: &[ColoredSpan] = match SpanRemap::between(&spans_text, text) {
+                None => &colored,
+                Some(remap) => {
+                    remapped = colored
+                        .iter()
+                        .filter_map(|s| {
+                            let (start, end) = remap.map(text, s.start, s.end, s.is_word)?;
+                            Some(ColoredSpan { start, end, ..*s })
+                        })
+                        .collect();
+                    &remapped
+                }
+            };
+            let mut job = build_layout_job_colored(text, spans, base_format.clone(), wrap_width);
             if let Some((s, e)) = menu_selection_bytes {
                 apply_selection_background(&mut job, s, e, selection_bg_color);
             }
@@ -1611,11 +1836,17 @@ impl<'t> SpellCheckTextEdit<'t> {
         // `AtomLayoutResponse`, so reach through to its inner `Response`.
         let response = output.response.response.clone();
 
-        // egui may have mutated `self.text` during `show` (e.g. the user just
-        // backspaced), so the cached spans — computed at the start of the frame
-        // against the previous, longer text — can now point past the end of the
-        // buffer or land mid-codepoint. Guard every slice so we never panic
-        // (see `build_layout_job` for the same rationale).
+        // egui may have mutated `self.text` during `show` (the user typed or
+        // backspaced). Carry the cached spans across that edit, as the layouter
+        // just did for painting, so the right-click handling below resolves the
+        // word actually under the pointer and next frame starts in sync.
+        if cache.rebase(self.text) {
+            ui.data_mut(|d| d.insert_temp(id, cache.clone()));
+        }
+
+        // Belt and braces: guard every slice against a span that is out of
+        // bounds or lands mid-codepoint, so a bad span can never panic (see
+        // `build_layout_job` for the same rationale).
         let len = self.text.len();
         let span_valid = |s: &WordSpan| {
             s.start < s.end
@@ -1974,7 +2205,7 @@ impl<'t> SpellCheckTextEdit<'t> {
         // this, callers that write the buffer back only when `response.changed()`
         // (a common pattern when editing a per-frame clone of shared state)
         // silently lose the applied correction on the next frame.
-        if menu_modified_text {
+        if menu_modified_text || key_modified_text {
             output.response.response.mark_changed();
         }
 
@@ -2141,40 +2372,81 @@ fn set_selection(ui: &Ui, id: egui::Id, start: usize, end: usize) {
     }
 }
 
-/// Undoes the last edit to the field identified by `id`, mirroring Ctrl+Z.
+/// One entry of a field's undo history, as egui's `TextEdit` records it.
+type HistoryState = (egui::text::CCursorRange, String);
+/// egui's undo history for one text field.
+type History = egui::util::undoer::Undoer<HistoryState>;
+
+/// Steps the undo history of the field identified by `id` (with `step` being
+/// one undo or one redo) until the **text** differs, and adopts that state.
 ///
-/// egui's [`TextEdit`] normally performs undo itself when it sees a Ctrl+Z key
-/// event during its own render. We can't inject that event after the fact (egui
-/// rebuilds the event list every frame), so instead we drive egui's own undo
-/// history directly: feed the current `(selection, text)` to the field's
-/// [`TextEditUndoer`](egui::widgets::text_edit::TextEditState::undoer) and adopt
-/// the previous state it returns, storing the mutated undoer back so a following
-/// redo (Ctrl+Y / Ctrl+Shift+Z) still works. A no-op when there's nothing to
-/// undo, so the menu item is always safe to click.
+/// egui's history records `(selection, text)` pairs, so merely clicking
+/// somewhere else in the field creates an undo point of its own. Left to egui,
+/// Ctrl+Z after a click therefore "undoes" the click: the caret jumps back and
+/// the text is untouched, and it can take several presses to reach the edit the
+/// user meant. Editors do not treat caret movement as undoable, so this walks
+/// past every entry whose text equals the current text and stops at the first
+/// that differs. The caret lands where that entry recorded it.
 ///
-/// Returns `true` when a previous state was adopted (the buffer was mutated),
-/// so the caller can mark its response as changed.
-fn undo_text_edit(ui: &Ui, id: egui::Id, text: &mut String) -> bool {
+/// If the history holds no entry with a different text, nothing is changed at
+/// all: neither the buffer, the caret, nor the stored history.
+///
+/// Returns `true` when a state was adopted (the buffer was mutated), so the
+/// caller can mark its response as changed.
+fn step_text_history(
+    ui: &Ui,
+    id: egui::Id,
+    text: &mut String,
+    step: fn(&mut History, &HistoryState) -> Option<HistoryState>,
+) -> bool {
     use egui::text::{CCursor, CCursorRange};
     use egui::widgets::text_edit::TextEditState;
 
-    if let Some(mut state) = TextEditState::load(ui.ctx(), id) {
-        let cursor_range = state
-            .cursor
-            .char_range()
-            .unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
-        let mut undoer = state.undoer();
-        let current = (cursor_range, text.clone());
-        if let Some((new_range, new_text)) = undoer.undo(&current).cloned() {
+    let Some(mut state) = TextEditState::load(ui.ctx(), id) else {
+        return false;
+    };
+    let cursor_range = state
+        .cursor
+        .char_range()
+        .unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
+    let mut history = state.undoer();
+    let mut current = (cursor_range, text.clone());
+    // Each step moves one entry between the undo and redo stacks, so this ends.
+    while let Some(next) = step(&mut history, &current) {
+        if next.1 != *text {
+            let (new_range, new_text) = next;
             *text = new_text;
-            state.set_undoer(undoer);
+            state.set_undoer(history);
             state.cursor.set_char_range(Some(new_range));
             state.store(ui.ctx(), id);
             ui.memory_mut(|mem| mem.request_focus(id));
             return true;
         }
+        current = next;
     }
     false
+}
+
+/// Undoes the last edit to the field identified by `id`. Backs both Ctrl+Z and
+/// the context menu's Undo item, and skips caret-only history entries; see
+/// [`step_text_history`]. A no-op when there's nothing to undo, so the menu
+/// item is always safe to click.
+///
+/// Returns `true` when the buffer was mutated.
+fn undo_text_edit(ui: &Ui, id: egui::Id, text: &mut String) -> bool {
+    step_text_history(ui, id, text, |history, current| {
+        history.undo(current).cloned()
+    })
+}
+
+/// Redoes the last undone edit to the field identified by `id` (Ctrl+Y /
+/// Ctrl+Shift+Z), skipping caret-only history entries like [`undo_text_edit`].
+///
+/// Returns `true` when the buffer was mutated.
+fn redo_text_edit(ui: &Ui, id: egui::Id, text: &mut String) -> bool {
+    step_text_history(ui, id, text, |history, current| {
+        history.redo(current).cloned()
+    })
 }
 
 /// Selects the entire buffer of the field identified by `id`, like Ctrl+A, and
@@ -2858,7 +3130,7 @@ mod tests {
 
         // The worker computes on another thread, so poll for its result.
         let deadline = Instant::now() + Duration::from_secs(60);
-        let (done_key, outcome) = loop {
+        let (done_key, done_text, outcome) = loop {
             if let Some(res) = background::take(id) {
                 break res;
             }
@@ -2870,6 +3142,7 @@ mod tests {
         };
 
         assert_eq!(done_key, key, "result must carry the requested key");
+        assert_eq!(done_text, TEXT, "result must carry the text it indexes");
         let flagged: Vec<&str> = outcome
             .spans
             .iter()
@@ -3393,6 +3666,365 @@ mod tests {
         let text = "quik quik brown";
         let out = replace_span(text, 5, 9, "quick");
         assert_eq!(out, "quik quick brown");
+    }
+
+    /// Flags `old` with the real checker, rebases the result onto `new`, and
+    /// returns the surviving flagged words as they now read in `new`. Also
+    /// asserts the core invariant: a span that survives covers the same word.
+    fn rebased_words<'a>(old: &str, new: &'a str) -> Vec<&'a str> {
+        let mut cache = SpellCache {
+            spans: misspelled_spans(old, &ctx()),
+            spans_text: old.into(),
+            ..Default::default()
+        };
+        let before: Vec<&str> = cache.spans.iter().map(|s| &old[s.start..s.end]).collect();
+        assert_eq!(cache.rebase(new), old != new);
+        assert_eq!(&*cache.spans_text, new);
+        let after: Vec<&str> = cache.spans.iter().map(|s| &new[s.start..s.end]).collect();
+        for word in &after {
+            assert!(before.contains(word), "{word:?} was not flagged in {old:?}");
+        }
+        after
+    }
+
+    #[test]
+    fn underline_follows_its_word_when_text_is_typed_before_it() {
+        // The reported bug: typing ahead of a flagged word left the underline
+        // on the old byte offsets, so it slid left off the word.
+        assert_eq!(rebased_words("the quik fox", "see the quik fox"), ["quik"]);
+        assert_eq!(rebased_words("the quik fox", "the  quik fox"), ["quik"]);
+        assert_eq!(rebased_words("quik fox", "a quik fox"), ["quik"]);
+        // ...and deleting before it.
+        assert_eq!(rebased_words("see the quik fox", "the quik fox"), ["quik"]);
+        assert_eq!(rebased_words("the quik fox", "quik fox"), ["quik"]);
+    }
+
+    #[test]
+    fn underline_stays_put_when_text_changes_after_it() {
+        assert_eq!(rebased_words("the quik", "the quik brown"), ["quik"]);
+        assert_eq!(rebased_words("the quik brown", "the quik"), ["quik"]);
+        assert_eq!(rebased_words("the quik", "the quik"), ["quik"]);
+    }
+
+    #[test]
+    fn underline_is_dropped_when_its_word_is_edited() {
+        // Inside the word, and joined onto either end of it: the token changed,
+        // so the old verdict no longer applies (the re-check decides).
+        assert!(rebased_words("the quik fox", "the quick fox").is_empty());
+        assert!(rebased_words("the quik fox", "the quikk fox").is_empty());
+        assert!(rebased_words("the quik fox", "the quiks fox").is_empty());
+        assert!(rebased_words("the quik fox", "the xquik fox").is_empty());
+        assert!(rebased_words("the quik fox", "the qquik fox").is_empty());
+        assert!(rebased_words("the quik fox", "thequik fox").is_empty());
+        assert!(rebased_words("the quik fox", "the quikfox").is_empty());
+        // Punctuation beside it does not change the token.
+        assert_eq!(rebased_words("the quik fox", "the quik, fox"), ["quik"]);
+        assert_eq!(rebased_words("the quik fox", "the (quik fox"), ["quik"]);
+    }
+
+    #[test]
+    fn only_the_edited_word_loses_its_underline() {
+        let old = "a quik brwn fox jumpd";
+        assert_eq!(
+            rebased_words(old, "so a quik brwn fox jumpd"),
+            ["quik", "brwn", "jumpd"]
+        );
+        assert_eq!(
+            rebased_words(old, "a quik brown fox jumpd"),
+            ["quik", "jumpd"]
+        );
+        // Two separate edits collapse into one changed region: what lies
+        // between them is dropped, never misplaced.
+        assert_eq!(
+            rebased_words(old, "a quick brwn fox jumped"),
+            [] as [&str; 0]
+        );
+        assert_eq!(
+            rebased_words(old, "a quick brwn fox jumpd"),
+            ["brwn", "jumpd"]
+        );
+    }
+
+    #[test]
+    fn rebase_is_char_boundary_safe_with_multibyte_edits() {
+        // "é" (C3 A9) and "è" (C3 A8) share a leading byte; "→"/"←" share two.
+        // The changed region must snap outwards to whole chars, on both sides.
+        assert_eq!(rebased_words("é quik", "è quik"), ["quik"]);
+        assert_eq!(rebased_words("quik é", "quik è"), ["quik"]);
+        assert_eq!(
+            rebased_words("→ quik → fox", "← quik ← fox"),
+            [] as [&str; 0]
+        );
+        assert_eq!(rebased_words("quik → fox", "quik ← fox"), ["quik"]);
+        assert_eq!(rebased_words("→ quik", "→ € quik"), ["quik"]);
+        assert_eq!(rebased_words("ñ quik", "ññ quik"), ["quik"]);
+        let remap = SpanRemap::between("aé", "aè").expect("texts differ");
+        assert_eq!((remap.prefix, remap.old_end, remap.new_end), (1, 3, 3));
+    }
+
+    #[test]
+    fn remap_handles_repeated_characters_and_extremes() {
+        // The suffix must not reach back into the prefix.
+        let remap = SpanRemap::between("aa", "aaa").expect("texts differ");
+        assert_eq!((remap.prefix, remap.old_end, remap.new_end), (2, 2, 3));
+        let remap = SpanRemap::between("aaa", "aa").expect("texts differ");
+        assert_eq!((remap.prefix, remap.old_end, remap.new_end), (2, 3, 2));
+        assert_eq!(SpanRemap::between("same", "same"), None);
+        // To and from empty, and a wholesale replacement.
+        assert!(rebased_words("the quik fox", "").is_empty());
+        assert!(rebased_words("", "the quik fox").is_empty());
+        assert!(rebased_words("the quik fox", "ZZZ").is_empty());
+    }
+
+    #[cfg(feature = "grammar")]
+    #[test]
+    fn grammar_spans_are_rebased_with_the_text() {
+        let old = "This is an test of it.";
+        let spans = grammar_spans(old);
+        assert!(!spans.is_empty(), "expected a grammar lint in {old:?}");
+        let flagged: Vec<String> = spans
+            .iter()
+            .map(|g| old[g.start..g.end].to_owned())
+            .collect();
+        let mut cache = SpellCache {
+            grammar_spans: spans,
+            spans_text: old.into(),
+            ..Default::default()
+        };
+        let new = "Well: This is an test of it.";
+        assert!(cache.rebase(new));
+        let moved: Vec<String> = cache
+            .grammar_spans
+            .iter()
+            .map(|g| new[g.start..g.end].to_owned())
+            .collect();
+        assert_eq!(moved, flagged);
+        // Editing inside the lint drops it.
+        assert!(cache.rebase("Well: This is a test of it."));
+        assert!(cache.grammar_spans.is_empty());
+    }
+
+    /// Runs one headless frame showing a multiline widget over `text`, feeding
+    /// it `events`, and returns the widget id plus the text slices the painted
+    /// galley underlines.
+    fn show_frame(
+        egui_ctx: &egui::Context,
+        text: &mut String,
+        events: Vec<egui::Event>,
+    ) -> (egui::Id, Vec<String>) {
+        show_frame_at(egui_ctx, text, events, None)
+    }
+
+    /// [`show_frame`] at an explicit input `time` (seconds), for tests that
+    /// depend on egui's time-based undo points.
+    fn show_frame_at(
+        egui_ctx: &egui::Context,
+        text: &mut String,
+        events: Vec<egui::Event>,
+        time: Option<f64>,
+    ) -> (egui::Id, Vec<String>) {
+        let mut result = None;
+        let input = egui::RawInput {
+            events,
+            time,
+            ..Default::default()
+        };
+        let output = egui_ctx.run_ui(input, |ui| {
+            let output = SpellCheckTextEdit::multiline(text)
+                .id_salt("underline_sync_test")
+                .show(ui);
+            let job = &output.galley.job;
+            let underlined = job
+                .sections
+                .iter()
+                .filter(|s| s.format.underline != Stroke::NONE)
+                .map(|s| job.text[s.byte_range.start.0..s.byte_range.end.0].to_owned())
+                .collect();
+            result = Some((output.response.response.id, underlined));
+        });
+        output.drop_without_applying_deltas();
+        result.expect("the widget was shown")
+    }
+
+    /// The cache as it stands once a check of `text` has completed and been
+    /// adopted, computed with the real checker.
+    fn checked_cache(text: &str) -> SpellCache {
+        let key = Some(cache_key_with_signature(text, ctx().signature()));
+        SpellCache {
+            key,
+            pending_key: key,
+            spans: misspelled_spans(text, &ctx()),
+            spans_text: text.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Stores a collapsed caret at char index `at` for the widget `id`.
+    fn put_caret(egui_ctx: &egui::Context, id: egui::Id, at: usize) {
+        use egui::text::{CCursor, CCursorRange};
+        use egui::widgets::text_edit::TextEditState;
+        let mut state = TextEditState::load(egui_ctx, id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(at))));
+        state.store(egui_ctx, id);
+    }
+
+    fn key_press(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn ctrl_z_undoes_the_edit_not_a_caret_move() {
+        use egui::widgets::text_edit::TextEditState;
+        use egui::{Key, Modifiers};
+
+        // Type, then move the caret (as a click would), each followed by a
+        // pause long enough for egui to record an undo point. egui's history
+        // then ends in a caret-only entry, and its own Ctrl+Z would merely put
+        // the caret back. One press must undo the typing instead.
+        let egui_ctx = egui::Context::default();
+        let mut text = "hello world".to_owned();
+        let mut time = 0.0;
+        let mut frame = |text: &mut String, events: Vec<egui::Event>| {
+            time += 5.0; // well past egui's undo "stable time"
+            show_frame_at(&egui_ctx, text, events, Some(time)).0
+        };
+        let id = frame(&mut text, vec![]);
+        egui_ctx.memory_mut(|m| m.request_focus(id));
+        put_caret(&egui_ctx, id, "hello".len());
+        frame(&mut text, vec![]);
+
+        frame(&mut text, vec![egui::Event::Text(",".to_owned())]);
+        frame(&mut text, vec![]);
+        frame(&mut text, vec![]);
+        assert_eq!(text, "hello, world");
+
+        put_caret(&egui_ctx, id, 2);
+        frame(&mut text, vec![]);
+        frame(&mut text, vec![]);
+        frame(&mut text, vec![]);
+
+        frame(&mut text, vec![key_press(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(text, "hello world", "one Ctrl+Z must undo the typing");
+
+        // Redo is symmetric, by either shortcut, and a second undo in between
+        // with nothing left to undo changes nothing.
+        frame(&mut text, vec![key_press(Key::Y, Modifiers::COMMAND)]);
+        assert_eq!(text, "hello, world", "Ctrl+Y must redo it");
+        frame(&mut text, vec![key_press(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(text, "hello world");
+        let redo_z = key_press(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+        frame(&mut text, vec![redo_z]);
+        assert_eq!(text, "hello, world", "Ctrl+Shift+Z must redo, not undo");
+
+        // With only caret moves in the history, Ctrl+Z leaves the caret alone.
+        frame(&mut text, vec![key_press(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(text, "hello world");
+        put_caret(&egui_ctx, id, 4);
+        frame(&mut text, vec![]);
+        frame(&mut text, vec![]);
+        frame(&mut text, vec![key_press(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(text, "hello world");
+        let caret = TextEditState::load(&egui_ctx, id)
+            .and_then(|s| s.cursor.char_range())
+            .expect("caret stored");
+        assert_eq!(
+            usize::from(caret.primary.index),
+            4,
+            "caret must not jump back"
+        );
+    }
+
+    #[test]
+    fn dropped_underline_is_rechecked_when_the_edit_is_undone() {
+        // Type a letter onto a flagged word, then backspace it. The first edit
+        // drops the underline (the token changed); the second restores exactly
+        // the text that was last checked. If the cache still claimed that text
+        // as checked, no re-check would ever be scheduled and the underline
+        // would stay gone until some unrelated edit.
+        // Default fonts on purpose: with no glyphs the galley is empty and egui
+        // clamps every stored caret to 0.
+        let egui_ctx = egui::Context::default();
+        let original = "the quik fox";
+        let mut text = original.to_owned();
+        let (id, _) = show_frame(&egui_ctx, &mut text, vec![]);
+        egui_ctx.data_mut(|d| d.insert_temp(id, checked_cache(&text)));
+        egui_ctx.memory_mut(|m| m.request_focus(id));
+        put_caret(&egui_ctx, id, "the quik".len());
+
+        let (_, underlined) = show_frame(
+            &egui_ctx,
+            &mut text,
+            vec![egui::Event::Text("k".to_owned())],
+        );
+        assert_eq!(text, "the quikk fox");
+        assert!(underlined.is_empty(), "the edited word is not underlined");
+
+        let backspace = egui::Event::Key {
+            key: egui::Key::Backspace,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = show_frame(&egui_ctx, &mut text, vec![backspace]);
+        assert_eq!(text, original, "back to the text that was last checked");
+        let _ = show_frame(&egui_ctx, &mut text, vec![]);
+
+        let cache: SpellCache = egui_ctx.data(|d| d.get_temp(id)).expect("cache stored");
+        let current = Some(cache_key_with_signature(&text, ctx().signature()));
+        assert_ne!(
+            cache.key, current,
+            "the cache must not claim this text is checked"
+        );
+        assert_eq!(
+            cache.pending_key, current,
+            "a re-check of it must be pending"
+        );
+        assert!(cache.needs_dispatch, "and still waiting to be dispatched");
+    }
+
+    #[test]
+    fn typing_before_a_flagged_word_keeps_its_underline_on_it_the_same_frame() {
+        // End to end through `show`: the keystroke is applied inside
+        // `TextEdit::show`, which then calls our layouter with the new text
+        // while the cached spans still index the old one. The galley painted on
+        // that very frame must already have the underline under "quik".
+        // Default fonts on purpose: with no glyphs the galley is empty and egui
+        // clamps every stored caret to 0.
+        let egui_ctx = egui::Context::default();
+        let mut text = "the quik fox".to_owned();
+        let (id, _) = show_frame(&egui_ctx, &mut text, vec![]);
+
+        // Stand in for a finished check of the current text.
+        let cache = checked_cache(&text);
+        egui_ctx.data_mut(|d| d.insert_temp(id, cache));
+        let (_, underlined) = show_frame(&egui_ctx, &mut text, vec![]);
+        assert_eq!(underlined, ["quik"]);
+
+        egui_ctx.memory_mut(|m| m.request_focus(id));
+
+        for (typed, expected) in [("so ", "so the quik fox"), ("and ", "and so the quik fox")] {
+            // Type at the very start each time.
+            put_caret(&egui_ctx, id, 0);
+
+            let events = vec![egui::Event::Text(typed.to_owned())];
+            let (_, underlined) = show_frame(&egui_ctx, &mut text, events);
+            assert_eq!(text, expected, "the keystrokes must have been applied");
+            assert_eq!(underlined, ["quik"], "underline must follow the word");
+            // ...and the stored spans were carried along for the next frame.
+            let cache: SpellCache = egui_ctx.data(|d| d.get_temp(id)).expect("cache stored");
+            assert_eq!(&*cache.spans_text, text);
+            let words: Vec<&str> = cache.spans.iter().map(|s| &text[s.start..s.end]).collect();
+            assert_eq!(words, ["quik"]);
+        }
     }
 
     #[test]

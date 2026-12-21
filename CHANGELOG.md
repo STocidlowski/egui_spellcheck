@@ -13,8 +13,7 @@ is bumped for this crate's own fixes and features within that egui line.
 > **Version not bumped.** This entry is left as `Unreleased` deliberately. The
 > crate version tracks the supported `egui` release (0.36.x ↔ egui 0.36) and the
 > patch component is the maintainer's call; the work below does not claim a
-> number. Note that the currently published `0.36.3` has no entry of its own —
-> the hold-to-dictate feature was released without one.
+> number.
 
 ### Changed
 
@@ -100,6 +99,34 @@ is bumped for this crate's own fixes and features within that egui line.
 
 ### Fixed
 
+- **Underlines no longer slide off their words while typing.** Check results
+  lag the buffer by design — the check is debounced by 0.4 s and, on native,
+  runs on a worker thread — and until a fresh result landed the widget painted
+  the previous spans at their old byte offsets. Typing ahead of a flagged word
+  therefore moved the word but not its underline, which appeared to slide left
+  onto unrelated characters (`the quik fox` → `so the quik fox` underlined
+  `he q`), and a right-click in that window resolved the wrong word. The widget
+  now remembers which text its spans index and, whenever the buffer differs,
+  carries them across the edit: spans before the changed region stay, spans
+  after it shift by the length difference, and spans the edit touched are
+  dropped until the re-check decides afresh — and dropping one always schedules
+  that re-check, even if the text then returns to what was last checked (type a
+  letter onto a flagged word, backspace it). This happens inside the layouter
+  too, because egui applies a keystroke before laying the text out, so the
+  underline is correct on the same frame as the keystroke rather than one frame
+  late. It is derived from the text alone, so paste, undo, dictation and
+  host-side changes to the buffer are covered the same way. Grammar underlines
+  get the same treatment.
+
+- **Ctrl+Z no longer "undoes" a click.** egui's `TextEdit` records its undo
+  history as `(selection, text)` pairs, so simply clicking elsewhere in the
+  field created an undo point, and the next Ctrl+Z moved the caret back while
+  leaving the text alone. The widget now handles undo and redo itself (Ctrl+Z,
+  Ctrl+Y, Ctrl+Shift+Z and the context menu's Undo), still on egui's own
+  history, and steps past entries whose text is unchanged, so one press always
+  undoes or redoes an edit. With nothing but caret moves in the history it does
+  nothing at all.
+
 - **The default feature set did not build for `wasm32-unknown-unknown`, and
   nothing in CI caught it** — despite the crate advertising WASM support as a
   headline. `getrandom`, reached via `ahash` from both `harper-core` and
@@ -160,6 +187,45 @@ is bumped for this crate's own fixes and features within that egui line.
   carries a generation timestamp, so regenerating on a later date always changes
   the file even when the vocabulary is identical. Reproducibility holds within a
   run, not across dates.
+
+## Release 0.36.3
+
+_Entry written retrospectively: the release itself shipped without one._
+
+### Added
+
+- **Opt-in hold-to-dictate control.** `SpellCheckTextEdit::with_dictation`
+  takes a `DictationControl` and returns a `DictationTextEdit`, which draws the
+  usual spelling editor with a microphone button beside it. It works for both
+  `singleline` and `multiline` fields. Nothing changes for existing callers:
+  `show()` and the `Widget` impl paint no microphone.
+- **The crate draws the control and reports intent; the host does the rest.**
+  `DictationTextEdit::show` returns a `DictationTextEditOutput` carrying the
+  full `TextEditOutput` as `editor` (caret and galley included), the
+  microphone's `Response`, and an optional `DictationIntent` of `Start`,
+  `Finish` or `Cancel` for the host to act on once the text borrow ends. The
+  host supplies availability (`enabled`, `disabled_reason`) and feedback through
+  `DictationUiState` (`Idle`, `Starting`, `Recording`, `Processing`). This crate
+  owns no microphone, credentials, networking, LLM or document storage.
+- **Interaction.** Hold the primary pointer on the microphone, or Space while
+  it has keyboard focus, to start; release to finish, including a release
+  outside the button; Escape or loss of application focus cancels instead of
+  finishing. Pressing the microphone preserves the field's selection and text
+  focus. The microphone sits in a fixed-width gutter, so the field does not
+  resize when it appears; it shows on field hover or focus and stays visible
+  while a request is active.
+- **Host obligation.** The host must cancel its capture if the editor
+  disappears from the UI or its target changes while a hold is in progress; the
+  widget cannot report a release it is no longer drawn to see.
+- New public items re-exported at the crate root: `DictationControl`,
+  `DictationIntent`, `DictationTextEdit`, `DictationTextEditOutput` and
+  `DictationUiState`.
+
+### Changed
+
+- Crate version bumped to 0.36.3. GUI compatibility is unchanged: it still
+  targets `egui`/`eframe` 0.36.2.
+
 
 ## Release 0.36.2
 
