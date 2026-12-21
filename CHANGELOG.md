@@ -8,12 +8,7 @@ supported `egui` release (0.36.x targets egui 0.36), while the patch component
 is bumped for this crate's own fixes and features within that egui line.
 
 
-## Unreleased
-
-> **Version not bumped.** This entry is left as `Unreleased` deliberately. The
-> crate version tracks the supported `egui` release (0.36.x ↔ egui 0.36) and the
-> patch component is the maintainer's call; the work below does not claim a
-> number.
+## Release 0.36.4
 
 ### Changed
 
