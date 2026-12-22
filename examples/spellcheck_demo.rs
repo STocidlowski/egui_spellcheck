@@ -1,5 +1,8 @@
 use eframe::egui;
-use egui_spellcheck::SpellCheckTextEdit;
+use egui_spellcheck::{
+    SpellCheckTextEdit,
+    license_ui,
+};
 
 fn main() -> eframe::Result<()> {
     // Build the spelling/grammar engines up front (on a background thread
@@ -17,6 +20,7 @@ fn main() -> eframe::Result<()> {
 struct SpellcheckDemo {
     title: String,
     note: String,
+    show_license: bool,
 }
 
 impl Default for SpellcheckDemo {
@@ -24,6 +28,7 @@ impl Default for SpellcheckDemo {
         Self {
             title: "Follow-up notee".to_owned(),
             note: "They is feeling nausia after taking metformin. Reviewed labs, Quantaferon negative.\n\nRight-click an underlined word to see spelling or grammar suggestions.".to_owned(),
+            show_license: false,
         }
     }
 }
@@ -64,6 +69,20 @@ impl eframe::App for SpellcheckDemo {
             ui.small("Medical terminology is enabled for this build.");
             #[cfg(not(feature = "medical-en"))]
             ui.small("Medical terminology is disabled. Run with `--features medical-en` to enable it.");
+
+            if ui.button("Show license").clicked() {
+                self.show_license = !self.show_license;
+            }
+            if self.show_license {
+                egui::Window::new("License and attribution")
+                    .collapsible(false)
+                    .open(&mut self.show_license)
+                    .default_size([400.0, 500.0])
+                    .vscroll(true)
+                    .show(ui.ctx(), |ui| {
+                        license_ui(ui);
+                    });
+            }
         });
     }
 }

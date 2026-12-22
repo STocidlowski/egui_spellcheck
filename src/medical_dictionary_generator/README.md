@@ -425,7 +425,7 @@ breakdown, so the next new LAT is visible instead of invisible.
 ### 23. MeSH is an **opt-in** source (`--mesh-file`, `load_mesh_words`)
 Off by default, and **rejected for shipping** (2026-12-08): a MeSH build adds
 +13.8% relative false accepts and ships `acetominophen` as a literal headword
-(a genuine MeSH preferred term). See `medical_license.md`. Given a MeSH RDF
+(a genuine MeSH preferred term). See `THIRD_PARTY_NOTICES.md`. Given a MeSH RDF
 release it merges the curated single-word
 vocabulary (kinds `TopicalDescriptor/SCR_Disease/SCR_Protocol/SCR_Anatomy`, tree
 branches B and Z excluded, **whole-label required**), adding ~9.5k net head

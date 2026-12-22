@@ -140,7 +140,9 @@ still apply. Each source retains its own copyright and attribution:
   products, manufacturers, companies, or trademarks does not constitute its
   endorsement", and notes that "some resources ... are restricted in their use
   because they were developed by government contractors or grantees, or have
-  been licensed by a third party." This file records those statements. 
+  been licensed by a third party." This file records those statements; it does
+  not decide how they apply to ICD-10-CM, nor whether a word list extracted from
+  the descriptions changes their "substantive content".
 
   - Attribution used by this project:
     > This product includes words derived from ICD-10-CM (FY2027 release),
@@ -154,7 +156,10 @@ still apply. Each source retains its own copyright and attribution:
   and Category 3 restrictions for non-U.S. users. Category 4 (§12.4.2–12.4.3 of
   the UMLS license) restricts use to the United States and limits distribution;
   Category 3 (§12.3) excludes *"publishing or translating or creating derivative
-  works"*.
+  works"*. Earlier builds did read that copy, and an earlier revision of these
+  notices wrongly described it as public domain with no attribution required.
+  The current build lacks only fourteen of the previous build's headwords, ten
+  of them code or junk tokens.
 
 - **HPO — Human Phenotype Ontology** (`SAB = HPO`) — © The Human Phenotype
   Ontology Consortium, provided under the consortium's own Human Phenotype
@@ -177,6 +182,18 @@ still apply. Each source retains its own copyright and attribution:
   statement, that makes clear that the service/product is using HPO", with this wording: "This service/product is using the Human
   Phenotype Ontology (*version information*). Find out more at
   <http://www.human-phenotype-ontology.org>."
+
+  **Open question, not resolved here.** This project ships individual words
+  extracted from HPO term labels, filtered and merged with other sources, not
+  the HPO files themselves. Whether condition 3 reaches a derived word list is
+  a licence-interpretation question for the maintainer or counsel; this file
+  records the terms and does not answer it. Third-party reports that HPO is
+  "CC BY 4.0" could not be traced to an official HPO source and should not be
+  relied on.
+
+  Link status on 2026-12-21: `https://hpo.jax.org/app/license` (the URL HPO's
+  own GitHub `LICENSE.md` and README still point to) and
+  `https://hpo.jax.org/license` return 404; `https://hpo.jax.org` loads.
 
   Attribution used by this project:
 
@@ -202,17 +219,63 @@ general redistribution clause, clause 3:
 
 Two things follow, and they are independent of each other:
 
-**(a) The embedded-word-list.** The word list is embedded inside a 
+**(a) The embedded-word-list.** The word list is embedded inside a
 spell-checking application, and the application is not sold as a word list.
 The value is the editor, the UI, and the matching engine, not the vocabulary.
+This is a non-lawyer's reading that the project fits exception (a); it is not
+legal advice and has not been reviewed by counsel. Exception (a) is cumulative
+with (b), so the per-source §12 category restrictions still apply on top, which
+is why the public build reads only SRL 0 sources from UMLS and takes ICD-10-CM
+from CDC/NCHS.
+
+Clause 4 (**open action item**):
 
 > LICENSEE agrees to inform NLM prior to distributing any application(s) in
 > which it is using the UMLS Metathesaurus.
 
 This is an **offline obligation** — it is discharged by contacting the NLM. If this
 is used in an application, it is the responsibility of the distributor e.g. (holding 
-an UMLS license) to ensure this has been completed before release. Anyone 
-regenerating `medical.dic` must hold a valid UMLS license. 
+an UMLS license) to ensure this has been completed before release. Nothing in
+this repository can show whether it has been done. Anyone regenerating
+`medical.dic` must hold a valid UMLS license; the generator cannot currently
+read NLM's standalone RxNorm release instead.
+
+**(b) Acknowledgement and in-application notice (clauses 10 and 11).** The
+licence (read 2026-12-21 at
+<https://www.nlm.nih.gov/research/umls/knowledge_sources/metathesaurus/release/license_agreement.html>)
+also says:
+
+> LICENSEE shall acknowledge NLM as its source of the UMLS Metathesaurus,
+> citing the year and version number, in a suitable and customary manner but
+> may not in any way indicate or imply that NLM or any of the organizations
+> whose vocabulary sources are included in the UMLS has endorsed LICENSEE or
+> its products.
+
+and, where material from copyrighted sources is used (HPO is copyrighted), that
+the licensee is required "to display in full, prior to providing user access to
+the Metathesaurus or any of the vocabulary sources within the UMLS, the
+following wording":
+
+> Some material in the UMLS Metathesaurus is from copyrighted sources of the
+> respective copyright holders. Users of the UMLS Metathesaurus are solely
+> responsible for compliance with any copyright, patent or trademark
+> restrictions and are referred to the copyright, patent or trademark notices
+> appearing in the original sources, all of which are hereby incorporated by
+> reference.
+
+together with "a list of all of the vocabularies contained within the UMLS
+Metathesaurus that are used in the LICENSEE's application", indicating "for each
+vocabulary any appropriate copyright notice and whether the entire contents are
+present or only a portion of it."
+
+The crate provides these statements, and the per-source attributions above, as a
+ready-made egui view: `egui_spellcheck::license_ui` (source:
+`src/spell_check/license_text.rs`). An application that enables `medical-en`
+should show it, for example in its About / Licenses dialog. Whether an About
+dialog satisfies "prior to providing user access" is for the distributor to
+decide. The same clause 11 also contains (b) a prohibition on altering source
+content and (c) a requirement to include UMLS identifiers; this file records
+them and does not decide how they apply to a derived word list.
 
 ### Restrictively licensed sources — NOT included in the public build
 
@@ -239,6 +302,53 @@ LOINC) carry their own restrictive terms; consult the UMLS *Source Vocabulary
 Documentation* and each source's license before distributing any dictionary
 built from them.
 
+### Two `medical.dic` files on disk (counts rechecked 2026-12-21)
+
+| File | Entries (declared count line) | What it is |
+| --- | --- | --- |
+| `licensed/medical.dic` | **60,580** | built with `--include-licensed`; contains **SNOMED CT + MedDRA**. |
+| `src/spell_check/dictionaries/medical.dic` | **30,257** | the file compiled into the crate via `include_str!`. |
+
+`licensed/` is gitignored and `Cargo.toml`-excluded, and no code reads it, so it
+is invisible to git and to `cargo package`. But:
+
+> **Copying this working tree (rather than cloning it) redistributes
+> restrictively licensed SNOMED CT + MedDRA data sitting on disk.** `cp -r`, a
+> container image, a backup or a shared drive all carry `licensed/` along.
+> Delete it before handing the directory to anyone.
+
+### Quarantine: `C1.MedicalDictionary.dct` — oracle only, never a data source
+
+**Verified 2026-12-08.** `../C1.MedicalDictionary.dct` (beside the crate root,
+outside this git repo) is a ZIP holding `copyright.txt`, `en-US.words`
+(63,400), `medical.words` (44,488) and `drugs.words` (10,019). It is untracked
+and referenced nowhere in the code.
+
+**Verdict: usable as a gap-analysis oracle ("which words are we missing?") and
+for nothing else. No word from it may be copied into `medical.dic`.**
+
+- `medical.words` is **99.7% OpenMedSpel** (proven by diffing against a Wayback
+  recovery of the original e-medtools download; a local OpenMedSpel-derived
+  dictionary corroborates 91.75% raw / **98.01%** excluding space-segmented
+  artifacts). OpenMedSpel is **GPL** per its author's own archived README — but
+  the author **never shipped a LICENSE file and never stated a GPL version**
+  (Debian downstreams it as GPL-3+).
+- **The trap:** the archive's `copyright.txt` quotes OpenMedSpel's *"provided
+  'as is', with no warranty of any kind"* disclaimer while **omitting the GPL
+  sentence**. Keeping the warranty disclaimer and dropping the copyleft notice
+  is a license violation, not a shortcut.
+- `drugs.words` is only **35–45% OpenMedSpel** (local check: **35.35%**), so
+  ~**6,800 drug names** have no stated provenance and sit under ComponentOne's
+  *"All rights reserved"*, which permits distribution only *"with any
+  applications that use the C1SpellChecker component"* — **a component this
+  crate does not use.**
+- e-MedTools is dead (HTTP 522 since ~2019–2020), so the OpenMedSpel author
+  cannot be asked to clarify the GPL version or grant an exception.
+
+**Recommendation: remove or explicitly quarantine the file.** It is untracked and
+unreferenced, so removal is safe — and because it lives outside this crate's git
+repo, git will never flag its presence.
+
 ---
 
 ## MeSH (Medical Subject Headings)
@@ -260,7 +370,9 @@ built from them.
 > 2026-12-08 build (27,756 entries) and have not been repeated. **No MeSH data
 > is used in any dictionary shipped by this crate.** If MeSH is ever adopted, the curated filter
 > below and this notice must land in the same commit, and the MeSH delta needs its
-> own precision pass first — the whole-label filter alone is not enough.
+> own precision pass first — the whole-label filter alone is not enough (6,098 of
+> the 9,002 delta headwords are unknown to an independent medical oracle, and
+> 110 of them are ≤3 characters).
 
 - Files: none currently — `medical.aff` / `medical.dic` would carry words derived
   from MeSH term strings *if* a MeSH build were adopted. Nothing MeSH-derived is
@@ -301,7 +413,7 @@ built from them.
 > Courtesy of the U.S. National Library of Medicine
 
 This exact phrase must appear in a clear and conspicuous manner. In this crate
-that means: this file, `src/spell_check/dictionaries/medical_license.md`, the
+that means: this file, the
 crate's `README.md` "Data sources" section, and any `about`/third-party dialog
 rendered by downstream consumers of the binary.
 

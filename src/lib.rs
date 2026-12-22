@@ -16,6 +16,7 @@ pub use spell_check::{
     DictionaryStatus,
     SpellCheckTextEdit,
     dictionary_status,
+    license_text::license_ui,
     prewarm,
     suggestions,
 };

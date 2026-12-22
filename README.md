@@ -296,7 +296,10 @@ the crate can be combined with proprietary code in a larger work.
 The bundled dictionary data files (under
 `src/spell_check/dictionaries/`) are **licensed separately** from the crate's
 MPL-2.0 code. Full provenance and the applicable licenses are documented in
-[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md):
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). Several of these sources
+require an acknowledgement to be displayed to users; `egui_spellcheck::license_ui`
+renders all of them, ready to drop into your app's About / Licenses dialog.
+The sources are:
 
 - **`en_US`** Hunspell dictionary — WordNet 2.1 / SCOWL based; see the included
   license files.
@@ -314,7 +317,7 @@ MPL-2.0 code. Full provenance and the applicable licenses are documented in
   generator's `--include-licensed` switch for personal / authorized use, and a
   dictionary built that way must not be redistributed. The notices also record
   the conditions that still apply to a level 0 source: the general terms of the
-  UMLS licence, and HPO's own licence terms.
+  UMLS license, and HPO's own license terms.
 
 ## Development
 

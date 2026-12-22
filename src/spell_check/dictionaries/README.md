@@ -2,7 +2,7 @@
 
 These data files are licensed **separately** from the `egui_spellcheck` crate
 (which is MPL-2.0). See `THIRD_PARTY_NOTICES.md` at the repository root and the
-`*_license.*` files in this directory for the exact terms.
+`*_license.txt` files in this directory for the exact terms.
 
 ## US English dictionary
 
@@ -46,5 +46,7 @@ These data files are licensed **separately** from the `egui_spellcheck` crate
   A MeSH build was measured and rejected: +13.8% relative false accepts, and
   it ships the misspelling `acetominophen` as a literal headword (a genuine
   MeSH preferred term). No MeSH-derived word is in the `medical.dic` shipped
-  here. See `medical_license.md`.
-- License & attributions: `medical_license.md`.
+  here.
+- License & attributions: the "Medical terminology dictionary" section of
+  `THIRD_PARTY_NOTICES.md` at the repository root. That is the only copy; there
+  is no separate license file for the medical dictionary in this directory.

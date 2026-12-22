@@ -49,6 +49,8 @@ use std::{
 
 /// SymSpell-backed suggestion fallback. See `spell_check/fast_suggest.rs`.
 mod fast_suggest;
+/// License and attribution statements, and the UI that displays them.
+pub mod license_text;
 
 use egui::{
     Color32,
