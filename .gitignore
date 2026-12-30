@@ -3,6 +3,9 @@
 # JetBrains IDE project files
 /.idea/
 
+# Worktrees of coding agents
+/.claude/worktrees/
+
 # Python generator bytecode caches
 **/__pycache__/
 *.pyc
